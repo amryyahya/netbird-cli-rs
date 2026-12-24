@@ -1,0 +1,11 @@
+# rust-lld and the bundled musl link both ARM builds. Only the C and assembly in the
+# cryptography library needs a compiler; build-termux.sh supplies clang for that.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+
+# See the check in src/daemon/stack.rs.
+[env]
+SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT = "128"

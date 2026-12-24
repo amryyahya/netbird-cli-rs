@@ -1,0 +1,462 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index b84c538..660111a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,4 @@
++#![allow(unused)] // few features are on, and cargo shows warnings of local crates
+ #![cfg_attr(not(any(test, feature = "std")), no_std)]
+ #![deny(unsafe_code)]
+ 
+diff --git a/src/socket/tcp/congestion/reno.rs b/src/socket/tcp/congestion/reno.rs
+index 8c02954..6c5ccb7 100644
+--- a/src/socket/tcp/congestion/reno.rs
++++ b/src/socket/tcp/congestion/reno.rs
+@@ -14,12 +14,18 @@ pub struct Reno {
+ impl Reno {
+     pub fn new() -> Self {
+         Reno {
+-            cwnd: 1024 * 2,
++            // RFC 6928 allows ten segments.
++            cwnd: 1024 * 12,
+             min_cwnd: 1024 * 2,
+             ssthresh: usize::MAX,
+             rwnd: 64 * 1024,
+         }
+     }
++
++    /// RFC 5681 (4), with the congestion window for the flight size.
++    fn reduce_threshold(&mut self) {
++        self.ssthresh = (self.cwnd >> 1).max(self.min_cwnd * 2);
++    }
+ }
+ 
+ impl Controller for Reno {
+@@ -28,27 +34,30 @@ impl Controller for Reno {
+     }
+ 
+     fn on_ack(&mut self, _now: Instant, len: usize, _rtt: &RttEstimator) {
+-        let len = if self.cwnd < self.ssthresh {
++        let increase = if self.cwnd < self.ssthresh {
+             // Slow start.
+             len
+         } else {
+-            self.ssthresh = self.cwnd;
+-            self.min_cwnd
++            // One segment for each window that is acknowledged.
++            (self.min_cwnd * len / self.cwnd).clamp(1, self.min_cwnd)
+         };
+ 
+         self.cwnd = self
+             .cwnd
+-            .saturating_add(len)
++            .saturating_add(increase)
+             .min(self.rwnd)
+             .max(self.min_cwnd);
+     }
+ 
++    /// Called once for each loss, when fast recovery starts.
+     fn on_duplicate_ack(&mut self, _now: Instant) {
+-        self.ssthresh = (self.cwnd >> 1).max(self.min_cwnd);
++        self.reduce_threshold();
++        self.cwnd = self.ssthresh;
+     }
+ 
+     fn on_retransmit(&mut self, _now: Instant) {
+-        self.cwnd = (self.cwnd >> 1).max(self.min_cwnd);
++        self.reduce_threshold();
++        self.cwnd = self.min_cwnd;
+     }
+ 
+     fn set_mss(&mut self, mss: usize) {
+diff --git a/src/socket/tcp.rs b/src/socket/tcp.rs
+index 3cc436d..49a040a 100644
+--- a/src/socket/tcp.rs
++++ b/src/socket/tcp.rs
+@@ -283,7 +283,6 @@ enum Timer {
+     Retransmit {
+         expires_at: Instant,
+     },
+-    FastRetransmit,
+     ZeroWindowProbe {
+         expires_at: Instant,
+         delay: Duration,
+@@ -315,7 +314,6 @@ impl Timer {
+     fn should_retransmit(&self, timestamp: Instant) -> bool {
+         match *self {
+             Timer::Retransmit { expires_at } if timestamp >= expires_at => true,
+-            Timer::FastRetransmit => true,
+             _ => false,
+         }
+     }
+@@ -344,7 +342,6 @@ impl Timer {
+             } => PollAt::Ingress,
+             Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
+             Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
+-            Timer::FastRetransmit => PollAt::Now,
+             Timer::Close { expires_at } => PollAt::Time(expires_at),
+         }
+     }
+@@ -372,7 +369,6 @@ impl Timer {
+     fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
+         match *self {
+             Timer::Idle { .. }
+-            | Timer::FastRetransmit
+             | Timer::Retransmit { .. }
+             | Timer::ZeroWindowProbe { .. } => {
+                 *self = Timer::Retransmit {
+@@ -383,10 +379,6 @@ impl Timer {
+         }
+     }
+ 
+-    fn set_for_fast_retransmit(&mut self) {
+-        *self = Timer::FastRetransmit
+-    }
+-
+     fn set_for_close(&mut self, timestamp: Instant) {
+         *self = Timer::Close {
+             expires_at: timestamp + CLOSE_DELAY,
+@@ -419,7 +411,7 @@ impl Timer {
+     }
+ 
+     fn is_retransmit(&self) -> bool {
+-        matches!(self, Timer::Retransmit { .. } | Timer::FastRetransmit)
++        matches!(self, Timer::Retransmit { .. })
+     }
+ }
+ 
+@@ -518,6 +510,16 @@ pub struct Socket<'a> {
+     /// each other which have the same ACK number.
+     local_rx_dup_acks: u8,
+ 
++    /// RFC 6582 `recover`: the end of what had been sent when a loss was last noticed.
++    /// Until this is acknowledged, duplicate ACKs do not signal another loss.
++    recover: Option<TcpSeqNumber>,
++    /// Whether the loss was noticed by duplicate ACKs, rather than by the timer.
++    fast_recovery: bool,
++    /// Whether the first unacknowledged segment, and only that one, is to be sent again.
++    resend_first: bool,
++    /// Octets that left the network during fast recovery, as told by duplicate ACKs.
++    window_inflation: usize,
++
+     /// Duration for Delayed ACK. If None no ACKs will be delayed.
+     ack_delay: Option<Duration>,
+     /// Delayed ack timer. If set, packets containing exclusively
+@@ -598,6 +600,10 @@ impl<'a> Socket<'a> {
+             local_rx_last_ack: None,
+             local_rx_last_seq: None,
+             local_rx_dup_acks: 0,
++            recover: None,
++            fast_recovery: false,
++            resend_first: false,
++            window_inflation: 0,
+             ack_delay: Some(ACK_DELAY_DEFAULT),
+             ack_delay_timer: AckDelayTimer::Idle,
+             challenge_ack_timer: Instant::from_secs(0),
+@@ -910,6 +916,9 @@ impl<'a> Socket<'a> {
+         self.remote_last_ts = None;
+         self.ack_delay_timer = AckDelayTimer::Idle;
+         self.challenge_ack_timer = Instant::from_secs(0);
++        self.local_rx_last_ack = None;
++        self.local_rx_dup_acks = 0;
++        self.leave_recovery();
+ 
+         #[cfg(feature = "async")]
+         {
+@@ -1794,9 +1803,11 @@ impl<'a> Socket<'a> {
+             }
+ 
+             self.rtte.on_ack(cx.now(), ack_number);
+-            self.congestion_controller
+-                .inner_mut()
+-                .on_ack(cx.now(), ack_len, &self.rtte);
++            if ack_len > 0 && !self.fast_recovery {
++                self.congestion_controller
++                    .inner_mut()
++                    .on_ack(cx.now(), ack_len, &self.rtte);
++            }
+         }
+ 
+         // Disregard control flags we don't care about or shouldn't act on yet.
+@@ -2050,11 +2061,6 @@ impl<'a> Socket<'a> {
+                     // Increment duplicate ACK count
+                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
+ 
+-                    // Inform congestion controller of duplicate ACK
+-                    self.congestion_controller
+-                        .inner_mut()
+-                        .on_duplicate_ack(cx.now());
+-
+                     net_debug!(
+                         "received duplicate ACK for seq {} (duplicate nr {}{})",
+                         ack_number,
+@@ -2066,8 +2072,10 @@ impl<'a> Socket<'a> {
+                         }
+                     );
+ 
+-                    if self.local_rx_dup_acks == 3 {
+-                        self.timer.set_for_fast_retransmit();
++                    if self.fast_recovery {
++                        self.window_inflation += self.remote_mss;
++                    } else if self.local_rx_dup_acks == 3 && self.recover.is_none() {
++                        self.enter_fast_recovery(cx.now());
+                         net_debug!("started fast retransmit");
+                     }
+                 }
+@@ -2080,6 +2088,9 @@ impl<'a> Socket<'a> {
+                     self.local_rx_last_ack = Some(ack_number);
+                 }
+             };
++            if ack_len > 0 {
++                self.advance_recovery(ack_number, ack_len);
++            }
+             // We've processed everything in the incoming segment, so advance the local
+             // sequence number past it.
+             self.local_seq_no = ack_number;
+@@ -2100,7 +2111,7 @@ impl<'a> Socket<'a> {
+ 
+         // update timers.
+         match self.timer {
+-            Timer::Retransmit { .. } | Timer::FastRetransmit => {
++            Timer::Retransmit { .. } => {
+                 if ack_all {
+                     // RFC 6298: (5.2) ACK of all outstanding data turn off the retransmit timer.
+                     self.timer.set_for_idle(cx.now(), self.keep_alive);
+@@ -2257,8 +2268,14 @@ impl<'a> Socket<'a> {
+             0
+         };
+ 
+-        // Compare max_send with the congestion window.
+-        let max_send = max_send.min(self.congestion_controller.inner().window());
++        // The congestion window limits what is in flight, not just what is sent next.
++        let in_flight = self.remote_last_seq - self.local_seq_no;
++        let window = self
++            .congestion_controller
++            .inner()
++            .window()
++            .saturating_add(self.window_inflation);
++        let max_send = max_send.min(window.saturating_sub(in_flight));
+ 
+         // Can we send at least 1 octet?
+         let mut can_send = max_send != 0;
+@@ -2349,7 +2366,75 @@ impl<'a> Socket<'a> {
+         }
+     }
+ 
++    fn enter_fast_recovery(&mut self, now: Instant) {
++        self.recover = Some(self.remote_last_seq);
++        self.fast_recovery = true;
++        self.resend_first = true;
++        self.window_inflation = 3 * self.remote_mss;
++        // A sample taken across the loss would measure the recovery, not the path.
++        self.rtte.timestamp = None;
++        self.congestion_controller.inner_mut().on_duplicate_ack(now);
++        self.timer
++            .set_for_retransmit(now, self.rtte.retransmission_timeout());
++    }
++
++    /// RFC 6582 step 3, for an ACK of new data.
++    fn advance_recovery(&mut self, ack_number: TcpSeqNumber, ack_len: usize) {
++        match self.recover {
++            Some(recover) if ack_number < recover => {
++                if self.fast_recovery {
++                    self.resend_first = true;
++                    self.window_inflation =
++                        self.window_inflation.saturating_sub(ack_len) + self.remote_mss;
++                }
++            }
++            _ => self.leave_recovery(),
++        }
++    }
++
++    fn leave_recovery(&mut self) {
++        self.recover = None;
++        self.fast_recovery = false;
++        self.resend_first = false;
++        self.window_inflation = 0;
++    }
++
++    fn must_resend_first(&self) -> bool {
++        let sending = matches!(
++            self.state,
++            State::Established
++                | State::FinWait1
++                | State::Closing
++                | State::CloseWait
++                | State::LastAck
++        );
++        self.resend_first
++            && sending
++            && self.remote_win_len > 0
++            && self.remote_last_seq > self.local_seq_no
++    }
++
+     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
++    where
++        F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
++    {
++        if !self.must_resend_first() {
++            return self.dispatch_next(cx, emit);
++        }
++        // Send one segment from the start, then carry on where we were.
++        let resume = self.remote_last_seq;
++        self.remote_last_seq = self.local_seq_no;
++        let result = self.dispatch_next(cx, emit);
++        if result.is_ok() {
++            self.resend_first = false;
++        }
++        if self.tuple.is_some() && self.remote_last_seq < resume {
++            self.remote_last_seq = resume;
++        }
++        result
++    }
++
++    fn dispatch_next<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+     where
+         F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
+     {
+@@ -2394,6 +2479,13 @@ impl<'a> Socket<'a> {
+             // If a retransmit timer expired, we should resend data starting at the last ACK.
+             net_debug!("retransmitting");
+ 
++            // RFC 6582 step 4. The duplicate ACKs caused by sending all of it again must not
++            // be mistaken for another loss.
++            let sent = self.remote_last_seq;
++            let recover = self.recover.map_or(sent, |r| if r > sent { r } else { sent });
++            self.leave_recovery();
++            self.recover = Some(recover);
++
+             // Rewind "last sequence number sent", as if we never
+             // had sent them. This will cause all data in the queue
+             // to be sent again.
+@@ -2692,7 +2784,7 @@ impl<'a> Socket<'a> {
+         } else if self.state == State::Closed {
+             // Socket was aborted, we have an RST packet to transmit.
+             PollAt::Now
+-        } else if self.seq_to_transmit(cx) {
++        } else if self.seq_to_transmit(cx) || self.must_resend_first() {
+             // We have a data or flag packet to transmit.
+             PollAt::Now
+         } else if self.window_to_update() {
+@@ -6355,24 +6447,8 @@ mod test {
+             ..RECV_TEMPL
+         }));
+ 
+-        recv!(s, time 1105, Ok(TcpRepr {
+-            seq_number: LOCAL_SEQ + 1 + 6,
+-            ack_number: Some(REMOTE_SEQ + 1),
+-            payload:    &b"yyyyyy"[..],
+-            ..RECV_TEMPL
+-        }));
+-        recv!(s, time 1110, Ok(TcpRepr {
+-            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+-            ack_number: Some(REMOTE_SEQ + 1),
+-            payload:    &b"wwwwww"[..],
+-            ..RECV_TEMPL
+-        }));
+-        recv!(s, time 1115, Ok(TcpRepr {
+-            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+-            ack_number: Some(REMOTE_SEQ + 1),
+-            payload:    &b"zzzzzz"[..],
+-            ..RECV_TEMPL
+-        }));
++        // The other segments caused the duplicate ACKs, so they have arrived.
++        recv_nothing!(s, time 1105);
+ 
+         // After all was send out, enter *normal* retransmission,
+         // don't stay in fast retransmission.
+@@ -6651,6 +6727,95 @@ mod test {
+         );
+     }
+ 
++    fn ack(offset: usize) -> TcpRepr<'static> {
++        TcpRepr {
++            seq_number: REMOTE_SEQ + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + offset),
++            ..SEND_TEMPL
++        }
++    }
++
++    fn segment(offset: usize, payload: &'static [u8]) -> TcpRepr<'static> {
++        TcpRepr {
++            seq_number: LOCAL_SEQ + 1 + offset,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload,
++            ..RECV_TEMPL
++        }
++    }
++
++    #[test]
++    fn test_fast_recovery_resends_each_lost_segment_once() {
++        let mut s = socket_established();
++        s.remote_mss = 6;
++        send!(s, time 0, ack(0));
++        s.send_slice(b"aaaaaabbbbbbccccccddddddeeeeee").unwrap();
++        // "a" and "c" are lost.
++        recv!(s, time 1000, Ok(segment(0, b"aaaaaa")));
++        recv!(s, time 1000, Ok(segment(6, b"bbbbbb")));
++        recv!(s, time 1000, Ok(segment(12, b"cccccc")));
++        recv!(s, time 1000, Ok(segment(18, b"dddddd")));
++        recv!(s, time 1000, Ok(segment(24, b"eeeeee")));
++        send!(s, time 1010, ack(0));
++        send!(s, time 1010, ack(0));
++        send!(s, time 1010, ack(0));
++        recv!(s, time 1010, Ok(segment(0, b"aaaaaa")));
++        recv_nothing!(s, time 1010);
++
++        send!(s, time 1020, ack(12));
++        recv!(s, time 1020, Ok(segment(12, b"cccccc")));
++        recv_nothing!(s, time 1020);
++        // More duplicates belong to the same loss.
++        for _ in 0..5 {
++            send!(s, time 1025, ack(12));
++        }
++        recv_nothing!(s, time 1025);
++
++        send!(s, time 1030, ack(30));
++        recv_nothing!(s, time 1030);
++        assert!(s.recover.is_none() && !s.fast_recovery);
++        assert_eq!(s.window_inflation, 0);
++    }
++
++    #[test]
++    fn test_duplicate_acks_after_a_timeout_are_not_a_loss() {
++        let mut s = socket_established();
++        s.remote_mss = 6;
++        send!(s, time 0, ack(0));
++        s.send_slice(b"aaaaaabbbbbb").unwrap();
++        recv!(s, time 1000, Ok(segment(0, b"aaaaaa")));
++        recv!(s, time 1000, Ok(segment(6, b"bbbbbb")));
++        recv!(s, time 3000, Ok(segment(0, b"aaaaaa")));
++        recv!(s, time 3000, Ok(segment(6, b"bbbbbb")));
++        for _ in 0..4 {
++            send!(s, time 3010, ack(0));
++        }
++        recv_nothing!(s, time 3010);
++        send!(s, time 3020, ack(12));
++        assert!(s.recover.is_none());
++    }
++
++    #[cfg(feature = "socket-tcp-reno")]
++    #[test]
++    fn test_congestion_window_limits_what_is_in_flight() {
++        let mut s = socket_established();
++        s.set_congestion_control(CongestionControl::Reno);
++        s.remote_mss = 6;
++        s.congestion_controller.inner_mut().set_mss(6);
++        send!(s, time 0, ack(0));
++        // A timeout leaves room for a single segment.
++        s.congestion_controller
++            .inner_mut()
++            .on_retransmit(Instant::from_millis(0));
++        s.send_slice(b"aaaaaabbbbbbcccccc").unwrap();
++        recv!(s, time 1000, Ok(segment(0, b"aaaaaa")));
++        recv_nothing!(s, time 1000);
++        // Slow start doubles that.
++        send!(s, time 1010, ack(6));
++        recv!(s, time 1010, Ok(segment(6, b"bbbbbb")));
++        recv!(s, time 1010, Ok(segment(12, b"cccccc")));
++    }
++
+     #[test]
+     fn test_fast_retransmit_zero_window() {
+         let mut s = socket_established();

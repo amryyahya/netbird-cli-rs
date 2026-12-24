@@ -1,0 +1,3 @@
+disallowed-methods = [
+  { path = "std::fs::set_permissions", reason = "32-bit Android kills apps that call chmod" },
+]

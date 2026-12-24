@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Runs the Rust NetBird daemon inside Termux, without root, until Ctrl-C.
+# The NetBird network is reachable through a SOCKS5 proxy on 127.0.0.1:1080.
+set -euo pipefail
+
+: "${PREFIX:?run this inside Termux}"
+
+# Keeps Android from suspending Termux while the screen is off.
+command -v termux-wake-lock >/dev/null && termux-wake-lock || true
+
+exec "$PREFIX/bin/nb-daemon" "$@"
