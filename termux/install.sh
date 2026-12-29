@@ -21,10 +21,12 @@ pkg install -y resolv-conf
 install -Dm700 "$here/nb-$arch" "$PREFIX/bin/nb"
 install -Dm700 "$here/nb-daemon-$arch" "$PREFIX/bin/nb-daemon"
 install -Dm700 "$here/netbird-termux" "$PREFIX/bin/netbird-termux"
+install -Dm700 "$here/nb-tun-check" "$PREFIX/bin/nb-tun-check"
 
 echo
 echo "Installed. Start the daemon in one Termux session:  netbird-termux"
 echo "Then connect from a second session:                 nb up"
+echo "On a rooted device, for all apps instead of a proxy: NB_MODE=tun netbird-termux"
 echo
 echo "To log in to this device from your other peers:"
 echo "  pkg install openssh && passwd && sshd -o ListenAddress=127.0.0.1"

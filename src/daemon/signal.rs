@@ -63,7 +63,7 @@ impl Signal {
     }
 
     /// Stays connected for as long as it is polled.
-    pub async fn run(&self, session: &Session) {
+    pub async fn run(&self, session: &Session, mut moves: watch::Receiver<u64>) {
         let mut server = self.server.subscribe();
         let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(15));
         loop {
@@ -71,12 +71,18 @@ impl Signal {
                 return;
             };
             let target = target.expect("waited for a server");
+            moves.mark_unchanged();
+            let mut moved = false;
             let error = tokio::select! {
                 result = self.connect(&target, session, &mut backoff) => match result {
                     Ok(()) => Status::unavailable("the server closed the connection"),
                     Err(error) => error,
                 },
                 _ = server.changed() => Status::unavailable("the server address changed"),
+                Ok(()) = moves.changed() => {
+                    moved = true;
+                    Status::unavailable("the network changed")
+                }
             };
             info!("signal connection: {}", error.message());
             *self.client.lock().expect("signal lock") = None;
@@ -85,7 +91,9 @@ impl Signal {
                 link.connected = false;
                 link.error = error.message().to_string();
             }
-            tokio::time::sleep(backoff.delay()).await;
+            if !moved {
+                backoff.wait(&mut moves).await;
+            }
         }
     }
 

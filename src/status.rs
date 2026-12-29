@@ -50,7 +50,24 @@ fn check_startup(full: Option<&FullStatus>) -> Result<()> {
     Ok(())
 }
 
-pub fn text(response: &StatusResponse, profile: &str, detail: bool) -> String {
+/// How the daemon offers the overlay to apps. Only `nb-daemon` says so.
+#[derive(Default)]
+pub struct Mode {
+    name: Option<String>,
+    interface: Option<String>,
+}
+
+impl Mode {
+    pub fn from_metadata(headers: &tonic::metadata::MetadataMap) -> Self {
+        let read = |name: &str| Some(headers.get(name)?.to_str().ok()?.to_string());
+        Self {
+            name: read("nb-rs-mode"),
+            interface: read("nb-rs-interface"),
+        }
+    }
+}
+
+pub fn text(response: &StatusResponse, profile: &str, mode: &Mode, detail: bool) -> String {
     let status = response.status.as_str();
     if matches!(status, "NeedsLogin" | "LoginFailed" | "SessionExpired") {
         return format!(
@@ -76,11 +93,17 @@ pub fn text(response: &StatusResponse, profile: &str, detail: bool) -> String {
         out += &events_text(full);
         out.push('\n');
     }
-    out += &summary(response, full, profile, detail);
+    out += &summary(response, full, profile, mode, detail);
     printable(&out)
 }
 
-fn summary(response: &StatusResponse, full: &FullStatus, profile: &str, detail: bool) -> String {
+fn summary(
+    response: &StatusResponse,
+    full: &FullStatus,
+    profile: &str,
+    mode: &Mode,
+    detail: bool,
+) -> String {
     let local = full.local_peer_state.clone().unwrap_or_default();
     let management = full.management_state.clone().unwrap_or_default();
     let signal = full.signal_state.clone().unwrap_or_default();
@@ -122,6 +145,12 @@ fn summary(response: &StatusResponse, full: &FullStatus, profile: &str, detail: 
         lines.push(("NetBird IPv6", local.ipv6.clone()));
     }
     lines.push(("Interface type", interface.into()));
+    if let Some(name) = &mode.name {
+        lines.push(("Mode", name.clone()));
+    }
+    if let Some(interface) = &mode.interface {
+        lines.push(("Interface", interface.clone()));
+    }
     lines.push(("Quantum resistance", quantum_mechanism(&local).into()));
     lines.push(("Networks", list(&local.networks)));
     if let Some(expiry) = &response.session_expires_at {
@@ -236,7 +265,7 @@ fn nameservers_text(full: &FullStatus, detail: bool) -> String {
 }
 
 /// Uses the field names of `netbird status --json`, so scripts can read either.
-pub fn json(response: &StatusResponse, profile: &str) -> Value {
+pub fn json(response: &StatusResponse, profile: &str, mode: &Mode) -> Value {
     let full = response.full_status.clone().unwrap_or_default();
     let local = full.local_peer_state.clone().unwrap_or_default();
     let management = full.management_state.clone().unwrap_or_default();
@@ -284,6 +313,10 @@ pub fn json(response: &StatusResponse, profile: &str) -> Value {
         "sshServer": ssh_json(&full.ssh_server_state.clone().unwrap_or_default()),
         "vncServer": vnc_json(&full.vnc_server_state.clone().unwrap_or_default()),
     });
+    if let Some(name) = &mode.name {
+        value["mode"] = json!(name);
+        value["interface"] = json!(mode.interface);
+    }
     if response.session_expires_at.is_some() {
         value["sessionExpiresAt"] = rfc3339(response.session_expires_at.as_ref());
     }
@@ -583,14 +616,36 @@ mod tests {
     fn peers_sort_numerically_and_count() {
         let mut full = healthy();
         full.peers = vec![peer("100.64.0.10", "Connected"), peer("100.64.0.9", "Idle")];
-        let value = json(&response("Connected", Some(full)), "default");
+        let value = json(
+            &response("Connected", Some(full)),
+            "default",
+            &Mode::default(),
+        );
         assert_eq!(value["peers"]["details"][0]["netbirdIp"], "100.64.0.9");
         assert_eq!(value["peers"]["connected"], 1);
         assert_eq!(value["peers"]["details"][1]["connectionType"], "P2P");
     }
 
     #[test]
+    fn the_mode_shows_only_if_the_daemon_tells() {
+        let connected = response("Connected", Some(healthy()));
+        let official = Mode::default();
+        assert!(!text(&connected, "", &official, false).contains("Mode"));
+        assert!(json(&connected, "", &official).get("mode").is_none());
+        let mut headers = tonic::metadata::MetadataMap::new();
+        headers.insert("nb-rs-mode", "tun".parse().unwrap());
+        headers.insert("nb-rs-interface", "nb0".parse().unwrap());
+        let ours = Mode::from_metadata(&headers);
+        let shown = text(&connected, "", &ours, false);
+        assert!(shown.contains("Mode: tun") && shown.contains("Interface: nb0"));
+        assert_eq!(json(&connected, "", &ours)["interface"], "nb0");
+    }
+
+    #[test]
     fn hidden_details_are_reported_as_such() {
-        assert!(text(&response("Connected", None), "", false).contains("belongs to another user"));
+        assert!(
+            text(&response("Connected", None), "", &Mode::default(), false)
+                .contains("belongs to another user")
+        );
     }
 }

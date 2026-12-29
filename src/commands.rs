@@ -3,7 +3,7 @@
 use crate::cli::{Check, LoginArgs, NetworksCommand, ProfileCommand, StatusArgs, UpArgs};
 use crate::daemon::{proto, termux_prefix, Client};
 use crate::error::{err, printable, rpc, Error, Result};
-use crate::status;
+use crate::status::{self, Mode};
 use crate::user::invoking_user;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -112,7 +112,7 @@ pub async fn status(client: &mut Client, args: StatusArgs) -> Result<()> {
         return status::check(check, &fetch_status(client, full, false).await?);
     }
 
-    let response = fetch_status(client, true, false).await?;
+    let (response, mode) = fetch_status_and_mode(client, true, false).await?;
     if args.ipv4 || args.ipv6 {
         let local = response
             .full_status
@@ -137,9 +137,9 @@ pub async fn status(client: &mut Client, args: StatusArgs) -> Result<()> {
         Err(_) => String::new(),
     };
     if args.json {
-        show(&format!("{:#}\n", status::json(&response, &profile)))?;
+        show(&format!("{:#}\n", status::json(&response, &profile, &mode)))?;
     } else {
-        show(&status::text(&response, &profile, args.detail))?;
+        show(&status::text(&response, &profile, &mode, args.detail))?;
     }
     Ok(())
 }
@@ -372,15 +372,25 @@ async fn fetch_status(
     full: bool,
     wait: bool,
 ) -> Result<proto::StatusResponse> {
-    client
+    let (response, _) = fetch_status_and_mode(client, full, wait).await?;
+    Ok(response)
+}
+
+async fn fetch_status_and_mode(
+    client: &mut Client,
+    full: bool,
+    wait: bool,
+) -> Result<(proto::StatusResponse, Mode)> {
+    let response = client
         .status(proto::StatusRequest {
             get_full_peer_status: full,
             should_run_probes: false,
             wait_for_ready: wait.then_some(true),
         })
         .await
-        .map(tonic::Response::into_inner)
-        .map_err(rpc("get status"))
+        .map_err(rpc("get status"))?;
+    let mode = Mode::from_metadata(response.metadata());
+    Ok((response.into_inner(), mode))
 }
 
 async fn disconnect(client: &mut Client) -> Result<()> {

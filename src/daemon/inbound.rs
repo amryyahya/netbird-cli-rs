@@ -123,6 +123,13 @@ impl Rule {
         let protocol = match RuleProtocol::try_from(rule.protocol).ok()? {
             RuleProtocol::Unknown => return None,
             RuleProtocol::All => None,
+            RuleProtocol::Custom => Some(match rule.custom_protocol {
+                1 => RuleProtocol::Icmp,
+                6 => RuleProtocol::Tcp,
+                17 => RuleProtocol::Udp,
+                // Such packets are never let in, so the rule matches nothing.
+                _ => RuleProtocol::Custom,
+            }),
             protocol => Some(protocol),
         };
         let selected = rule.port_info.as_ref().and_then(|info| info.port_selection);
@@ -148,12 +155,7 @@ impl Rule {
         })
     }
 
-    fn matches(&self, source: Ipv4Addr, kind: Kind) -> bool {
-        let (protocol, port) = match kind {
-            Kind::Reply => return false,
-            Kind::Opening(port) | Kind::Service(port) => (RuleProtocol::Tcp, Some(port)),
-            Kind::Ping => (RuleProtocol::Icmp, None),
-        };
+    fn matches(&self, source: Ipv4Addr, protocol: RuleProtocol, port: Option<u16>) -> bool {
         let port_matches = match (&self.ports, port) {
             (Some(ports), Some(port)) => ports.contains(&port),
             // A ping has no port. Of a rule about ports, only a denial covers it.
@@ -201,7 +203,24 @@ impl Access {
     }
 
     pub fn allows(&self, source: Ipv4Addr, kind: Kind) -> bool {
-        let mut matching = self.rules.iter().filter(|r| r.matches(source, kind));
+        match kind {
+            Kind::Reply => false,
+            Kind::Opening(port) | Kind::Service(port) => {
+                self.allows_traffic(source, RuleProtocol::Tcp, Some(port))
+            }
+            Kind::Ping => self.allows_traffic(source, RuleProtocol::Icmp, None),
+        }
+    }
+
+    /// Whether a peer may send new traffic of a protocol to a port of this device.
+    pub fn allows_traffic(
+        &self,
+        source: Ipv4Addr,
+        protocol: RuleProtocol,
+        port: Option<u16>,
+    ) -> bool {
+        let matching = self.rules.iter();
+        let mut matching = matching.filter(|r| r.matches(source, protocol, port));
         let Some(first) = matching.next() else {
             return false;
         };
@@ -362,6 +381,21 @@ mod tests {
         assert!(all.allows(PEER, SSH) && all.allows(PEER, Kind::Ping));
         let udp = access(vec![rule(RuleAction::Accept, RuleProtocol::Udp, 0)]);
         assert!(!udp.allows(PEER, SSH));
+    }
+
+    #[test]
+    fn datagrams_have_rules_of_their_own() {
+        let dns = access(vec![rule(RuleAction::Accept, RuleProtocol::Udp, 53)]);
+        assert!(dns.allows_traffic(PEER, RuleProtocol::Udp, Some(53)));
+        assert!(!dns.allows_traffic(PEER, RuleProtocol::Udp, Some(54)));
+        assert!(!dns.allows_traffic(PEER, RuleProtocol::Tcp, Some(53)));
+        assert!(!dns.allows_traffic(OTHER, RuleProtocol::Udp, Some(53)));
+        let mut numbered = rule(RuleAction::Drop, RuleProtocol::Custom, 0);
+        numbered.custom_protocol = 17;
+        let all = rule(RuleAction::Accept, RuleProtocol::All, 0);
+        let access = access(vec![all, numbered]);
+        assert!(!access.allows_traffic(PEER, RuleProtocol::Udp, Some(53)));
+        assert!(access.allows_traffic(PEER, RuleProtocol::Tcp, Some(53)));
     }
 
     #[test]

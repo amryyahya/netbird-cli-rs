@@ -1,0 +1,157 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Checks tun mode on the device itself, while the daemon runs in another Termux session.
+#
+#   nb-tun-check <peer address> [TCP port on the peer] [UDP echo port on the peer]
+#
+# Needs root and: pkg install socat curl. Prints no keys. It asks before it switches Wi-Fi
+# off, removes the routing rule, or kills the daemon.
+set -uo pipefail
+
+: "${PREFIX:?run this inside Termux}"
+peer="${1:-}"
+tcp_port="${2:-}"
+udp_port="${3:-}"
+if [ -z "$peer" ]; then
+  sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit 1
+fi
+for tool in su socat curl nb; do
+  command -v "$tool" >/dev/null || { echo "missing: $tool" >&2; exit 1; }
+done
+
+failed=0
+pass() { echo "PASS  $1"; }
+fail() { echo "FAIL  $1"; failed=$((failed + 1)); }
+skip() { echo "SKIP  $1"; }
+check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name"; fi; }
+ask() { local answer; read -r -p "$1 [y/N] " answer </dev/tty; [ "$answer" = y ]; }
+root() { su -c "$1" </dev/null; }
+daemon_pid() { root 'pidof nb-daemon' | tr -d '\r'; }
+rule_count() { root 'ip rule' | grep -c '^9000:.*lookup 900'; }
+has_rule() { [ "$(rule_count)" = 1 ]; }
+reach_peer() { ping -c 1 -W 2 "$peer"; }
+internet() { curl -sf -m 10 -o /dev/null https://www.google.com/generate_204; }
+# wait_for <seconds> <command...>: prints how long it took
+wait_for() {
+  local limit="$1" from=$SECONDS; shift
+  while [ $((SECONDS - from)) -lt "$limit" ]; do
+    if "$@" >/dev/null 2>&1; then echo "      after about $((SECONDS - from)) s"; return 0; fi
+    sleep 1
+  done
+  return 1
+}
+other_rules() { root 'ip rule' | grep -v '^9000:'; }
+# usage_over <seconds>: CPU use of the daemon in percent of one core, and its memory
+usage_over() {
+  local pid ticks before after
+  pid="$(daemon_pid)"
+  ticks="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+  before="$(root "cat /proc/$pid/stat" | awk '{print $14 + $15}')"
+  sleep "$1"
+  after="$(root "cat /proc/$pid/stat" | awk '{print $14 + $15}')"
+  awk -v a="$after" -v b="$before" -v t="$ticks" -v s="$1" \
+    'BEGIN {printf "      CPU: %.2f%% of one core over %d s\n", (a - b) * 100 / t / s, s}'
+  root "cat /proc/$pid/status" | awk '/^(VmRSS|VmHWM)/ {printf "      %s %d kB\n", $1, $2}'
+}
+
+echo "== Setup"
+nb version
+status="$(nb status)"
+grep -E '^(Daemon status|Mode|Interface):' <<<"$status"
+own="$(nb status --ipv4)" || { echo "nb is not connected: run nb up first" >&2; exit 1; }
+check "the daemon runs in tun mode" grep -q '^Mode: tun' <<<"$status"
+check "nb0 has the address" bash -c "su -c 'ip addr show nb0' </dev/null | grep -q '$own/'"
+check "there is one rule, before Android's" has_rule
+root 'ip rule' | grep '^9000:'
+root 'ip route show table 900'
+rules_before="$(other_rules)"
+strangers="$(root "find '$PREFIX' ! -user $(id -u)" 2>/dev/null | head -5)"
+if [ -z "$strangers" ]; then pass "all Termux files belong to Termux"; else fail "files of another user: $strangers"; fi
+label_of() { root "ls -Zd '$1'" | awk '{print $1}'; }
+if [ "$(label_of "$PREFIX/var/lib/netbird/nb-rs.json")" = "$(label_of "$PREFIX/var/lib")" ]; then
+  pass "the settings carry Termux's SELinux label"
+else
+  fail "the settings carry another SELinux label"
+fi
+
+echo "== From this device to the peer"
+check "ping" ping -c 3 -W 2 "$peer"
+if [ -n "$tcp_port" ]; then
+  check "TCP to port $tcp_port" socat -u /dev/null "TCP:$peer:$tcp_port,connect-timeout=5"
+  if command -v termux-open-url >/dev/null; then
+    termux-open-url "http://$peer:$tcp_port/"
+    if ask "Did the page of the peer open in the browser?"; then pass "a normal app"; else fail "a normal app"; fi
+  fi
+else
+  skip "TCP and a normal app: no port given"
+fi
+if [ -n "$udp_port" ]; then
+  reply="$(echo nb-check | socat -t 3 - "UDP:$peer:$udp_port")"
+  if [ "$reply" = nb-check ]; then pass "UDP to port $udp_port"; else fail "UDP to port $udp_port"; fi
+else
+  skip "UDP: no port given"
+fi
+
+echo "== From the peer to this device"
+# Not in the Termux folder, so nothing is left there.
+hits="$(mktemp -d)"
+socat TCP-LISTEN:18080,fork,reuseaddr SYSTEM:"echo hello from the tablet; echo >'$hits/tcp'" &
+tcp_server=$!
+socat UDP-LISTEN:18081,fork,reuseaddr SYSTEM:"echo >'$hits/udp'; cat" &
+udp_server=$!
+socat TCP-LISTEN:18082,bind=127.0.0.1,fork,reuseaddr SYSTEM:"echo >'$hits/local'" &
+local_server=$!
+echo "Run these on the peer:"
+echo "  ping -c 3 $own"
+echo "  socat - TCP:$own:18080"
+echo "  echo hi | socat -t 3 - UDP:$own:18081"
+echo "  socat - TCP:$own:18082        # has to fail: listens on localhost only"
+if ask "Done, and did the ping get answers?"; then pass "ping from the peer"; else fail "ping from the peer"; fi
+check "TCP from the peer" test -e "$hits/tcp"
+check "UDP from the peer" test -e "$hits/udp"
+if [ -e "$hits/local" ]; then fail "a localhost server was reached"; else pass "localhost servers stay private"; fi
+kill "$tcp_server" "$udp_server" "$local_server" 2>/dev/null
+rm -r "$hits"
+
+echo "== CPU and memory, idle for 60 s (leave the tablet alone)"
+usage_over 60
+if [ -n "$tcp_port" ] && ask "Measure under load? Start a large download from the peer now, then answer y"; then
+  usage_over 20
+fi
+
+echo "== The rest of the network"
+check "the Internet works" internet
+if ask "Remove the routing rule, to see it come back?"; then
+  root "ip rule del priority 9000"
+  if wait_for 40 has_rule; then pass "the rule came back"; else fail "the rule came back"; fi
+fi
+if ask "Switch Wi-Fi off for 10 s and on again?"; then
+  root "svc wifi disable"; sleep 10; root "svc wifi enable"
+  if wait_for 90 internet; then pass "the Internet is back"; else fail "the Internet is back"; fi
+  if wait_for 60 reach_peer; then pass "the peer is back"; else fail "the peer is back"; fi
+  check "there is still one rule" has_rule
+fi
+if ask "Kill the daemon with kill -9?"; then
+  root "kill -9 $(daemon_pid)"; sleep 1
+  check "the Internet works without the daemon" internet
+  echo "Now start it again in the other session: NB_MODE=tun netbird-termux"
+  if wait_for 180 reach_peer; then pass "the peer is back"; else fail "the peer is back"; fi
+  check "there is one rule, not two" has_rule
+fi
+if [ "$(other_rules)" = "$rules_before" ]; then
+  pass "Android's rules are as before"
+else
+  echo "NOTE  Android's rules changed, which is normal if Wi-Fi was switched:"
+  diff <(echo "$rules_before") <(other_rules)
+fi
+
+if ask "Stop the daemon and check that nothing is left?"; then
+  time netbird-termux stop
+  if root 'ip link show nb0' >/dev/null 2>&1; then fail "nb0 is gone"; else pass "nb0 is gone"; fi
+  if [ "$(rule_count)" = 0 ]; then pass "the rule is gone"; else fail "the rule is gone"; fi
+  check "the Internet works" internet
+fi
+
+echo
+echo "$failed failed"
+[ "$failed" = 0 ]

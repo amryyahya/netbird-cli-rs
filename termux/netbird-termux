@@ -1,11 +1,53 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Runs the Rust NetBird daemon inside Termux, without root, until Ctrl-C.
-# The NetBird network is reachable through a SOCKS5 proxy on 127.0.0.1:1080.
+# Runs the Rust NetBird daemon inside Termux until Ctrl-C.
+#
+#   netbird-termux               no root needed; a SOCKS5 proxy on 127.0.0.1:1080
+#   NB_MODE=tun netbird-termux   needs root; every app reaches the peers directly
+#   netbird-termux stop          stops the daemon, also one that lost its terminal
 set -euo pipefail
 
 : "${PREFIX:?run this inside Termux}"
+daemon="$PREFIX/bin/nb-daemon"
+
+# su may start with an environment of its own, so the settings are passed on by name.
+as_root() {
+  local name command="export PREFIX=$(printf %q "$PREFIX")"
+  for name in NB_MODE NB_DAEMON_ADDR NB_STATE_DIR NB_LOG_LEVEL SSL_CERT_FILE; do
+    if [ -n "${!name:-}" ]; then command+=" $name=$(printf %q "${!name}")"; fi
+  done
+  su -c "$command; exec $(printf %q "$daemon") $*"
+}
+
+if [ "${1:-}" = stop ]; then
+  # Without root this fails for a daemon in tun mode, so root is asked for only then.
+  "$daemon" --stop 2>/dev/null || as_root --stop
+  exit
+fi
 
 # Keeps Android from suspending Termux while the screen is off.
 command -v termux-wake-lock >/dev/null && termux-wake-lock || true
 
-exec "$PREFIX/bin/nb-daemon" "$@"
+if [ "${NB_MODE:-netstack}" != tun ]; then
+  exec "$daemon" "$@"
+fi
+
+if ! command -v su >/dev/null; then
+  echo "NB_MODE=tun needs a rooted device with su" >&2
+  exit 1
+fi
+stopped=
+stop() {
+  stopped=yes
+  trap '' INT TERM HUP
+  as_root --stop || true
+}
+trap stop INT TERM HUP
+# The daemon is not a child of this script, so a signal to su would not reach it.
+as_root </dev/null &
+status=0
+wait $! || status=$?
+if [ -n "$stopped" ]; then
+  wait || true
+  status=0
+fi
+exit "$status"

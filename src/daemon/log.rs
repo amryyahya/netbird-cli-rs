@@ -1,6 +1,7 @@
 //! Leveled logging to stderr. Peer addresses and names belong at debug level only, and
 //! keys and tokens at no level.
 
+use std::io::Write;
 use std::sync::OnceLock;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -23,7 +24,8 @@ pub fn write(level: &str, message: std::fmt::Arguments) {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    eprintln!("{now} {level} {text}");
+    // The terminal may be gone, which must not keep the daemon from cleaning up.
+    let _ = writeln!(std::io::stderr(), "{now} {level} {text}");
 }
 
 macro_rules! info {

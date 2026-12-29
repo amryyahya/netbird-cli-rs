@@ -3,12 +3,13 @@
 use crate::config::Profile;
 use crate::crypto::{Key, SealedChannel};
 use crate::dns::{self, Family};
+use crate::firewall::{Ends, Firewall};
 use crate::inbound::{self, Access, Kind};
 use crate::log::{debug, info};
 use crate::management::{needs_login, Management, VERSION};
 use crate::net::{Backoff, Dialer, Server};
 use crate::proto::management::{
-    host_config::Protocol, NetbirdConfig, NetworkMap, RemotePeerConfig, SyncResponse,
+    host_config::Protocol, NetbirdConfig, NetworkMap, PeerConfig, RemotePeerConfig, SyncResponse,
 };
 use crate::proto::signalexchange::{body::Type, Body};
 use crate::relay::{peer_id, Packet, PeerId, RelayAccess, RelayConn, Relays};
@@ -16,6 +17,7 @@ use crate::routes::{overlay_ip, Lookup, Routes};
 use crate::signal::Signal;
 use crate::socks;
 use crate::stack::{OverlayStream, Stack, DEFAULT_MTU};
+use crate::tun::{self, Interface};
 use boringtun::noise::{Tunn, TunnResult};
 use std::collections::HashMap;
 use std::io;
@@ -43,6 +45,26 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const PACKET_QUEUE: usize = 1024;
 /// Room for a full packet with its WireGuard framing, or a handshake message.
 const TUNNEL_BUFFER: usize = 2048;
+
+/// How a session offers the overlay to the apps on this device.
+pub enum Transport {
+    /// As a proxy, with a TCP/IP stack inside this process.
+    Netstack { proxy: TcpListener, proxy_port: u16 },
+    /// As a network interface.
+    Tun(Arc<Interface>),
+}
+
+enum Overlay {
+    Netstack {
+        stack: Stack,
+        /// Never offered to peers, since the proxy has no login.
+        proxy_port: u16,
+    },
+    Tun {
+        interface: Arc<Interface>,
+        firewall: Mutex<Firewall>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Phase {
@@ -214,14 +236,14 @@ pub struct Session {
     pub public: Key,
     dialer: Arc<Dialer>,
     phase: watch::Sender<Phase>,
-    stack: Stack,
+    overlay: Overlay,
+    /// Counts how often the device moved to another network, as far as that is noticed.
+    moves: watch::Sender<u64>,
     relays: Relays,
     pub signal: Signal,
     peers: RwLock<Peers>,
     routes: RwLock<Routes>,
     access: RwLock<Access>,
-    /// Never offered to peers, since the proxy has no login.
-    proxy_port: u16,
     inbound_slots: Arc<Semaphore>,
     local: Mutex<Local>,
     pub management: Mutex<Link>,
@@ -252,22 +274,34 @@ impl Session {
         profile: Profile,
         dialer: Arc<Dialer>,
         phase: watch::Sender<Phase>,
-        proxy: TcpListener,
-        proxy_port: u16,
+        transport: Transport,
     ) -> Arc<Self> {
         let (packets, incoming) = mpsc::channel(PACKET_QUEUE);
         let public = profile.public_key();
-        let mtu = profile.mtu.map_or(DEFAULT_MTU, usize::from);
+        let (overlay, proxy) = match transport {
+            Transport::Netstack { proxy, proxy_port } => {
+                let stack = Stack::new(profile.mtu.map_or(DEFAULT_MTU, usize::from));
+                (Overlay::Netstack { stack, proxy_port }, Some(proxy))
+            }
+            Transport::Tun(interface) => {
+                let firewall = Mutex::default();
+                let overlay = Overlay::Tun {
+                    interface,
+                    firewall,
+                };
+                (overlay, None)
+            }
+        };
         let session = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             public,
-            stack: Stack::new(mtu),
+            overlay,
+            moves: watch::Sender::new(0),
             relays: Relays::new(dialer.clone(), public, packets),
             signal: Signal::new(dialer.clone(), &profile),
             peers: RwLock::default(),
             routes: RwLock::new(Routes::new(profile.selection.clone())),
             access: RwLock::default(),
-            proxy_port,
             inbound_slots: Arc::new(Semaphore::new(inbound::MAX_CONNECTIONS)),
             local: Mutex::default(),
             management: Mutex::new(Link {
@@ -285,17 +319,21 @@ impl Session {
         let s = session.clone();
         session.spawn(async move { s.follow_management().await });
         let s = session.clone();
-        session.spawn(async move { s.signal.run(&s).await });
+        session.spawn(async move { s.signal.run(&s, s.moves.subscribe()).await });
         let s = session.clone();
-        session.spawn(async move { s.relays.run().await });
+        session.spawn(async move { s.relays.run(s.moves.subscribe()).await });
         let s = session.clone();
         session.spawn(async move { s.receive_packets(incoming).await });
         let s = session.clone();
         session.spawn(async move { s.send_packets().await });
         let s = session.clone();
         session.spawn(async move { s.run_timers().await });
+        if let Some(proxy) = proxy {
+            let s = session.clone();
+            session.spawn(async move { socks::serve(proxy, s).await });
+        }
         let s = session.clone();
-        session.spawn(async move { socks::serve(proxy, s).await });
+        session.spawn(async move { s.follow_moves().await });
         session
     }
 
@@ -309,6 +347,25 @@ impl Session {
         self.token.cancel();
         self.tasks.close();
         let _ = timeout(STOP_TIMEOUT, self.tasks.wait()).await;
+        self.release_interface();
+    }
+
+    fn release_interface(&self) {
+        if let Overlay::Tun { interface, .. } = &self.overlay {
+            if let Err(error) = interface.configure(None) {
+                info!("{error}");
+            }
+        }
+    }
+
+    /// Passes on that the device moved, which only tun mode can notice.
+    async fn follow_moves(&self) {
+        if let Overlay::Tun { interface, .. } = &self.overlay {
+            let mut moves = interface.moves();
+            while moves.changed().await.is_ok() {
+                self.moves.send_modify(|count| *count += 1);
+            }
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -337,10 +394,19 @@ impl Session {
 
     async fn follow_management(&self) {
         let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+        let mut moves = self.moves.subscribe();
         loop {
-            let error = match self.sync(&mut backoff).await {
-                Ok(()) => Status::unavailable("the server closed the connection"),
-                Err(error) => error,
+            moves.mark_unchanged();
+            let mut moved = false;
+            let error = tokio::select! {
+                result = self.sync(&mut backoff) => match result {
+                    Ok(()) => Status::unavailable("the server closed the connection"),
+                    Err(error) => error,
+                },
+                Ok(()) = moves.changed() => {
+                    moved = true;
+                    Status::unavailable("the network changed")
+                }
             };
             info!("management connection: {}", error.message());
             {
@@ -352,9 +418,12 @@ impl Session {
                 self.set_phase(Phase::NeedsLogin);
                 // Management withdrew the registration, so the tunnels end too.
                 self.token.cancel();
+                self.release_interface();
                 return;
             }
-            tokio::time::sleep(backoff.delay()).await;
+            if !moved {
+                backoff.wait(&mut moves).await;
+            }
         }
     }
 
@@ -420,12 +489,9 @@ impl Session {
                     .split('/')
                     .next()
                     .and_then(|ip| ip.parse().ok());
-                if local.ip != ip {
-                    local.ip = ip;
-                    if let Some(ip) = ip {
-                        self.stack.set_address(ip);
-                    }
-                }
+                let changed = local.ip != ip;
+                local.ip = ip;
+                self.set_address(config, ip.filter(|_| changed));
             }
             local.name.clone()
         };
@@ -434,9 +500,28 @@ impl Session {
             map,
             self.public,
             &name,
-            !self.profile.disable_client_routes,
+            // Only the overlay itself is routed to the interface.
+            !self.profile.disable_client_routes && !self.is_tun(),
         );
         self.update_peers(&map.remote_peers);
+    }
+
+    /// `changed` is the address, if it differs from the one before.
+    fn set_address(&self, config: &PeerConfig, changed: Option<Ipv4Addr>) {
+        match &self.overlay {
+            Overlay::Netstack { stack, .. } => {
+                if let Some(ip) = changed {
+                    stack.set_address(ip);
+                }
+            }
+            Overlay::Tun { interface, .. } => {
+                let settings = tun::Settings::new(&config.address, self.profile.mtu, config.mtu);
+                let result = settings.and_then(|settings| interface.configure(Some(settings)));
+                if let Err(error) = result {
+                    interface.fail(error);
+                }
+            }
+        }
     }
 
     fn update_peers(&self, remote: &[RemotePeerConfig]) {
@@ -689,13 +774,58 @@ impl Session {
     }
 
     fn accept_packet(&self, peer: &Peer, source: Ipv4Addr, packet: &[u8]) {
+        match &self.overlay {
+            Overlay::Netstack { stack, proxy_port } => {
+                self.accept_in_netstack(stack, *proxy_port, peer, source, packet);
+            }
+            Overlay::Tun {
+                interface,
+                firewall,
+            } => self.accept_in_tun(interface, firewall, peer, packet),
+        }
+    }
+
+    fn accept_in_tun(
+        &self,
+        interface: &Interface,
+        firewall: &Mutex<Firewall>,
+        peer: &Peer,
+        packet: &[u8],
+    ) {
+        let Some(own) = self.own_ip() else { return };
+        let peer = peer.about.lock().expect("about lock").ip;
+        let access = self.access.read().expect("access lock");
+        let admitted = firewall.lock().expect("firewall lock").admits(
+            packet,
+            Ends { peer, own },
+            std::time::Instant::now(),
+            |protocol, port| {
+                !self.profile.block_inbound && access.allows_traffic(peer, protocol, port)
+            },
+        );
+        drop(access);
+        if !admitted {
+            debug!("refusing a packet from {peer}");
+        } else if let Err(error) = interface.send(packet) {
+            debug!("deliver a packet: {error}");
+        }
+    }
+
+    fn accept_in_netstack(
+        &self,
+        stack: &Stack,
+        proxy_port: u16,
+        peer: &Peer,
+        source: Ipv4Addr,
+        packet: &[u8],
+    ) {
         let Some(kind) = inbound::classify(packet) else {
             return;
         };
         if kind == Kind::Reply {
             let routes = self.routes.read().expect("routes lock");
             if routes.may_send_from(peer.key, source) {
-                self.stack.receive(packet);
+                stack.receive(packet);
             }
             return;
         }
@@ -708,29 +838,29 @@ impl Session {
         }
         match kind {
             Kind::Opening(port) | Kind::Service(port)
-                if inbound::local_port(port) == self.proxy_port => {}
-            Kind::Opening(port) => self.connect_peer(port, packet),
-            Kind::Service(_) => self.stack.receive(packet),
-            Kind::Ping => self.answer_ping(packet),
+                if inbound::local_port(port) == proxy_port => {}
+            Kind::Opening(port) => self.connect_peer(stack, port, packet),
+            Kind::Service(_) => stack.receive(packet),
+            Kind::Ping => self.answer_ping(stack, packet),
             Kind::Reply => {}
         }
     }
 
-    fn answer_ping(&self, packet: &[u8]) {
-        let here = self.local().ip.map(|ip| ip.octets());
+    fn answer_ping(&self, stack: &Stack, packet: &[u8]) {
+        let here = self.own_ip().map(|ip| ip.octets());
         if packet.get(16..20) == here.as_ref().map(|ip| &ip[..]) {
             if let Some(reply) = inbound::answer_ping(packet) {
-                self.stack.send(reply);
+                stack.send(reply);
             }
         }
     }
 
-    fn connect_peer(&self, port: u16, opening: &[u8]) {
+    fn connect_peer(&self, stack: &Stack, port: u16, opening: &[u8]) {
         let Ok(slot) = self.inbound_slots.clone().try_acquire_owned() else {
             info!("too many incoming connections, refusing another");
             return;
         };
-        let (stack, opening) = (self.stack.clone(), opening.to_vec());
+        let (stack, opening) = (stack.clone(), opening.to_vec());
         self.spawn(async move {
             let _slot = slot;
             if let Err(error) = inbound::connect_peer(&stack, port, &opening).await {
@@ -740,18 +870,56 @@ impl Session {
     }
 
     async fn send_packets(&self) {
+        match &self.overlay {
+            Overlay::Netstack { stack, .. } => self.send_from_netstack(stack).await,
+            Overlay::Tun {
+                interface,
+                firewall,
+            } => {
+                let error = self.send_from_tun(interface, firewall).await;
+                interface.fail(format!("read from {}: {error}", tun::NAME));
+            }
+        }
+    }
+
+    async fn send_from_netstack(&self, stack: &Stack) {
         loop {
-            let (packets, delay) = self.stack.poll();
+            let (packets, delay) = stack.poll();
             for packet in packets {
                 let Some(target) = packet.get(16..20) else {
                     continue;
                 };
                 let target = <[u8; 4]>::try_from(target).expect("four bytes").into();
-                if let Some(peer) = self.route(target).and_then(|key| self.peer(key)) {
-                    peer.send(&packet);
-                }
+                self.send_to(target, &packet);
             }
-            self.stack.wait(delay).await;
+            stack.wait(delay).await;
+        }
+    }
+
+    async fn send_from_tun(&self, interface: &Interface, firewall: &Mutex<Firewall>) -> io::Error {
+        let mut buffer = [0u8; TUNNEL_BUFFER];
+        loop {
+            let packet = match interface.receive(&mut buffer).await {
+                // Someone raised the MTU of the interface. Peers cannot take such packets.
+                Ok(length) if length > usize::from(*tun::MTU_RANGE.end()) => continue,
+                Ok(length) => &buffer[..length],
+                Err(error) => return error,
+            };
+            let Some(own) = self.own_ip() else { continue };
+            let now = std::time::Instant::now();
+            let target = firewall
+                .lock()
+                .expect("firewall lock")
+                .outgoing(packet, own, now);
+            if let Some(target) = target {
+                self.send_to(target, packet);
+            }
+        }
+    }
+
+    fn send_to(&self, target: Ipv4Addr, packet: &[u8]) {
+        if let Some(peer) = self.route(target).and_then(|key| self.peer(key)) {
+            peer.send(packet);
         }
     }
 
@@ -796,7 +964,11 @@ impl Session {
         if self.route(*target.ip()).is_none() {
             return Err(DialError::NoRoute);
         }
-        match timeout(limit, self.stack.connect(target)).await {
+        // Only the proxy opens connections, and tun mode has none.
+        let Overlay::Netstack { stack, .. } = &self.overlay else {
+            return Err(DialError::NoRoute);
+        };
+        match timeout(limit, stack.connect(target)).await {
             Ok(Ok(stream)) => Ok(stream),
             Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
                 Err(DialError::Refused)
@@ -862,6 +1034,14 @@ impl Session {
         timeout(RESOLVE_TIMEOUT, dns::ask_stream(stream, name, Family::V4))
             .await?
             .map(ipv4_only)
+    }
+
+    pub fn is_tun(&self) -> bool {
+        matches!(self.overlay, Overlay::Tun { .. })
+    }
+
+    fn own_ip(&self) -> Option<Ipv4Addr> {
+        self.local.lock().expect("local lock").ip
     }
 
     pub fn local(&self) -> Local {

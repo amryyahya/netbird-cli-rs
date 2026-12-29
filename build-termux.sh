@@ -25,6 +25,6 @@ for bin in nb nb-daemon; do
   cp "target/aarch64-unknown-linux-musl/release/$bin" "dist/nb-termux/$bin-aarch64"
   cp "target/armv7-unknown-linux-musleabihf/release/$bin" "dist/nb-termux/$bin-armv7"
 done
-cp termux/install.sh termux/netbird-termux dist/nb-termux/
+cp termux/install.sh termux/netbird-termux termux/nb-tun-check dist/nb-termux/
 tar -C dist -czf dist/nb-termux.tar.gz nb-termux
 ls -l dist/nb-termux.tar.gz

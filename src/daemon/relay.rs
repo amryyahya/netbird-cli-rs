@@ -166,7 +166,7 @@ impl Relays {
     }
 
     /// Keeps the home relay connected for as long as it is polled.
-    pub async fn run(&self) {
+    pub async fn run(&self, mut moves: watch::Receiver<u64>) {
         let mut access = self.access.subscribe();
         let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
         loop {
@@ -177,19 +177,41 @@ impl Relays {
                 }
                 continue;
             }
-            match self.connect_any(&current).await {
+            moves.mark_unchanged();
+            let connected = tokio::select! {
+                result = self.connect_any(&current) => result,
+                Ok(()) = moves.changed() => continue,
+            };
+            match connected {
                 Ok(conn) => {
                     info!("connected to the relay");
                     backoff.reset();
                     let closed = conn.closed.clone();
                     self.home.send_replace(Some(Arc::new(conn)));
-                    closed.cancelled().await;
+                    tokio::select! {
+                        _ = closed.cancelled() => {}
+                        Ok(()) = moves.changed() => {
+                            closed.cancel();
+                            self.close_foreign();
+                            self.home.send_replace(None);
+                            continue;
+                        }
+                    }
                     self.home.send_replace(None);
                     info!("lost the relay connection");
                 }
                 Err(error) => info!("cannot connect to a relay: {error}"),
             }
-            tokio::time::sleep(backoff.delay()).await;
+            backoff.wait(&mut moves).await;
+        }
+    }
+
+    fn close_foreign(&self) {
+        for slot in self.foreign.lock().expect("relay lock").values() {
+            // One that is locked is still being connected.
+            if let Some(conn) = slot.try_lock().ok().and_then(|conn| conn.upgrade()) {
+                conn.closed.cancel();
+            }
         }
     }
 

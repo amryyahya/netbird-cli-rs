@@ -2,13 +2,14 @@
 
 use crate::config::{Profile, Store};
 use crate::crypto::Key;
-use crate::engine::{Phase, Session};
+use crate::engine::{Phase, Session, Transport};
 use crate::log::info;
 use crate::management::{needs_login, parse_server, Management, VERSION};
 use crate::net::Dialer;
 use crate::oauth::DeviceLogin;
 use crate::proto::daemon::{self as pb, daemon_service_server::DaemonService};
 use crate::routes::Selection;
+use crate::tun::{self, Interface};
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
@@ -17,18 +18,56 @@ use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio::time::timeout;
-use tonic::{Code, Request, Response, Status};
+use tokio_util::sync::CancellationToken;
+use tonic::{metadata::MetadataValue, Code, Request, Response, Status};
 
 const UP_TIMEOUT: Duration = Duration::from_secs(50);
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
-const MTU_RANGE: std::ops::RangeInclusive<i64> = 576..=1420;
+/// Tell `nb` how this daemon works. The official status message has no fields for it.
+const HEADER_MODE: &str = "nb-rs-mode";
+const HEADER_INTERFACE: &str = "nb-rs-interface";
 
 type Reply<T> = Result<Response<T>, Status>;
+
+/// How the overlay is offered to apps, which stays the same while the daemon runs.
+pub enum Mode {
+    Netstack { proxy_port: u16 },
+    Tun(Arc<Interface>),
+}
+
+impl Mode {
+    async fn transport(&self) -> Result<Transport, Status> {
+        let proxy_port = match self {
+            Self::Netstack { proxy_port } => *proxy_port,
+            Self::Tun(interface) => return Ok(Transport::Tun(interface.clone())),
+        };
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, proxy_port))
+            .await
+            .map_err(|e| {
+                Status::failed_precondition(format!(
+                    "listen for the SOCKS5 proxy on port {proxy_port}: {e}"
+                ))
+            })?;
+        Ok(Transport::Netstack { proxy, proxy_port })
+    }
+
+    fn describe<T>(&self, response: &mut Response<T>) {
+        let (mode, interface) = match self {
+            Self::Netstack { .. } => ("netstack", "none"),
+            Self::Tun(_) => ("tun", tun::NAME),
+        };
+        let headers = response.metadata_mut();
+        headers.insert(HEADER_MODE, MetadataValue::from_static(mode));
+        headers.insert(HEADER_INTERFACE, MetadataValue::from_static(interface));
+    }
+}
 
 pub struct Service {
     dialer: Arc<Dialer>,
     phase: watch::Sender<Phase>,
-    proxy_port: u16,
+    mode: Mode,
+    /// Set once the daemon ends, after which no session starts.
+    stopping: CancellationToken,
     /// Held for the whole of every operation that changes something, so they cannot mix.
     control: Mutex<Control>,
     /// The running session, which status requests read while an operation is in progress.
@@ -48,11 +87,12 @@ struct PendingLogin {
 }
 
 impl Service {
-    pub fn new(store: Store, dialer: Arc<Dialer>, proxy_port: u16) -> Self {
+    pub fn new(store: Store, dialer: Arc<Dialer>, mode: Mode) -> Self {
         Self {
             dialer,
             phase: watch::Sender::new(Phase::Idle),
-            proxy_port,
+            mode,
+            stopping: CancellationToken::new(),
             control: Mutex::new(Control { store, login: None }),
             session: std::sync::Mutex::new(None),
         }
@@ -70,8 +110,10 @@ impl Service {
         }
     }
 
+    /// Ends the session at once, without waiting for an operation in progress. That one
+    /// ends with the process, and settings are only ever replaced as a whole.
     pub async fn shut_down(&self) {
-        let _control = self.control.lock().await;
+        self.stopping.cancel();
         self.stop_session(Phase::Idle).await;
     }
 
@@ -82,22 +124,18 @@ impl Service {
 
     async fn start_session(&self, control: &Control) -> Result<(), Status> {
         self.stop_session(Phase::Idle).await;
-        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, self.proxy_port))
-            .await
-            .map_err(|e| {
-                Status::failed_precondition(format!(
-                    "listen for the SOCKS5 proxy on port {}: {e}",
-                    self.proxy_port
-                ))
-            })?;
-        let session = Session::start(
+        let transport = self.mode.transport().await?;
+        let mut current = self.session.lock().expect("session lock");
+        // Checked under the lock, so that shutting down finds every session.
+        if self.stopping.is_cancelled() {
+            return Err(Status::unavailable("the daemon is stopping"));
+        }
+        *current = Some(Session::start(
             control.store.active().clone(),
             self.dialer.clone(),
             self.phase.clone(),
-            proxy,
-            self.proxy_port,
-        );
-        *self.session.lock().expect("session lock") = Some(session);
+            transport,
+        ));
         Ok(())
     }
 
@@ -236,12 +274,22 @@ impl Service {
         phase
     }
 
+    fn require_networks(&self) -> Result<(), Status> {
+        match self.mode {
+            Mode::Netstack { .. } => Ok(()),
+            Mode::Tun(_) => Err(Status::failed_precondition(
+                "networks behind other peers are not available in tun mode",
+            )),
+        }
+    }
+
     fn change_networks(
         &self,
         control: &mut Control,
         request: pb::SelectNetworksRequest,
         select: bool,
     ) -> Result<(), Status> {
+        self.require_networks()?;
         let session = self.session().ok_or_else(not_connected)?;
         let ids = request.network_i_ds;
         let known: BTreeSet<String> =
@@ -293,11 +341,11 @@ impl Changes {
             ));
         }
         let mtu = match self.mtu {
-            Some(mtu) if !MTU_RANGE.contains(&mtu) => {
+            Some(mtu) if !u16::try_from(mtu).is_ok_and(|m| tun::MTU_RANGE.contains(&m)) => {
                 return Err(Status::invalid_argument(format!(
                     "the MTU must be between {} and {}",
-                    MTU_RANGE.start(),
-                    MTU_RANGE.end()
+                    tun::MTU_RANGE.start(),
+                    tun::MTU_RANGE.end()
                 )));
             }
             mtu => mtu.and_then(|mtu| u16::try_from(mtu).ok()),
@@ -520,12 +568,14 @@ impl DaemonService for Service {
         let session = self.session();
         let phase = *self.phase.borrow();
         let full = request.get_full_peer_status;
-        Ok(Response::new(pb::StatusResponse {
+        let mut response = Response::new(pb::StatusResponse {
             status: phase_name(phase).into(),
             daemon_version: VERSION.into(),
             full_status: full.then(|| session.map(|s| full_status(&s)).unwrap_or_default()),
             ..Default::default()
-        }))
+        });
+        self.mode.describe(&mut response);
+        Ok(response)
     }
 
     async fn set_config(
@@ -582,6 +632,7 @@ impl DaemonService for Service {
         &self,
         _: Request<pb::ListNetworksRequest>,
     ) -> Reply<pb::ListNetworksResponse> {
+        self.require_networks()?;
         let session = self.session().ok_or_else(not_connected)?;
         let networks = session.with_routes(|routes| routes.networks());
         let routes = networks

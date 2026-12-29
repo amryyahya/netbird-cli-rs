@@ -1,7 +1,8 @@
-//! A NetBird daemon that needs neither root nor a TUN device, made for Termux.
+//! A NetBird daemon made for Termux, which reaches peers through relays.
 //!
-//! It reaches peers through relays and offers their network to local apps as a SOCKS5
-//! proxy. Peers that the access policies allow can ping it and use its TCP servers.
+//! By default it needs neither root nor a TUN device, and offers the overlay to local apps
+//! as a SOCKS5 proxy. Peers that the access policies allow can ping it and use its TCP
+//! servers. In tun mode, which needs root, all apps use the overlay like any network.
 
 // tonic fixes the size of the Status type its traits return.
 #![allow(clippy::result_large_err)]
@@ -10,17 +11,22 @@ mod config;
 mod crypto;
 mod dns;
 mod engine;
+mod firewall;
 mod inbound;
+mod lock;
 mod log;
 mod management;
 mod net;
+mod netlink;
 mod oauth;
+mod privileges;
 mod relay;
 mod routes;
 mod service;
 mod signal;
 mod socks;
 mod stack;
+mod tun;
 
 // Generated from the whole NetBird APIs, of which this daemon uses a part.
 #[allow(clippy::all, dead_code, deprecated)]
@@ -37,21 +43,28 @@ mod proto {
 }
 
 use log::{info, warning};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tonic::transport::Server;
 
 const DEFAULT_PROXY_PORT: u16 = 1080;
 const ROOT: u32 = 0;
+const STOP_LIMIT: Duration = Duration::from_millis(1500);
 
 struct Settings {
     socket: PathBuf,
     state: PathBuf,
     proxy_port: u16,
+    tun: bool,
+    /// Its owner becomes the user of the daemon when that was started as root.
+    home: PathBuf,
 }
 
 impl Settings {
@@ -72,69 +85,156 @@ impl Settings {
                 .map_err(|_| "NB_SOCKS5_LISTENER_PORT is not a port number")?,
             None => DEFAULT_PROXY_PORT,
         };
+        let tun = match var("NB_MODE").as_deref() {
+            None | Some("netstack") => false,
+            Some("tun") => true,
+            Some(_) => return Err("NB_MODE must be netstack or tun".into()),
+        };
+        let state: PathBuf = var("NB_STATE_DIR")
+            .unwrap_or(format!("{prefix}/var/lib/netbird"))
+            .into();
         Ok(Self {
             socket,
-            state: var("NB_STATE_DIR")
-                .unwrap_or(format!("{prefix}/var/lib/netbird"))
-                .into(),
+            home: match prefix.as_str() {
+                "" => state.clone(),
+                prefix => prefix.into(),
+            },
+            state,
             proxy_port,
+            tun,
         })
     }
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        None => {}
+enum Command {
+    Run,
+    Stop,
+}
+
+fn main() -> ExitCode {
+    let command = match std::env::args().nth(1).as_deref() {
+        None => Command::Run,
+        Some("--stop") => Command::Stop,
         Some("--version") => {
             println!("{}", management::VERSION);
             return ExitCode::SUCCESS;
         }
         Some(_) => {
-            eprintln!("usage: nb-daemon [--version]");
+            eprintln!("usage: nb-daemon [--version | --stop]");
             return ExitCode::FAILURE;
         }
-    }
+    };
     // Keeps the socket and the settings private to this user. Changing the mode of the
     // socket afterwards is no option: 32-bit Android kills apps that call chmod.
     unsafe { libc::umask(0o077) };
-    match run().await {
+    let result = match command {
+        Command::Run => start(),
+        Command::Stop => stop(),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error}");
+            // The terminal may be gone by now, which must not end in a panic.
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run() -> Result<(), String> {
+fn stop() -> Result<(), String> {
     let settings = Settings::from_env()?;
-    // First, since holding the socket also means holding the settings.
+    if privileges::is_root() {
+        privileges::drop_to(
+            &privileges::owner_of(&settings.home)?,
+            privileges::Keep::Nothing,
+        )?;
+    }
+    match lock::stop_holder(&settings.state)? {
+        true => println!("Stopped"),
+        false => println!("No daemon is running"),
+    }
+    Ok(())
+}
+
+fn start() -> Result<(), String> {
+    let settings = Settings::from_env()?;
+    // Before any thread starts, see the privileges module.
+    let device = settings.tun.then(|| prepare_tun(&settings)).transpose()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("start the runtime: {e}"))?;
+    let result = runtime.block_on(run(settings, device));
+    runtime.shutdown_background();
+    result
+}
+
+fn prepare_tun(settings: &Settings) -> Result<File, String> {
+    if !privileges::is_root() {
+        return Err("NB_MODE=tun needs root, for example through su".into());
+    }
+    let device = tun::open_device()?;
+    let owner = privileges::owner_of(&settings.home)?;
+    privileges::drop_to(&owner, privileges::Keep::NetworkAdministration)?;
+    Ok(device)
+}
+
+async fn run(settings: Settings, device: Option<File>) -> Result<(), String> {
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut hangup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
+
+    config::create_directory(&settings.state)?;
+    // First, since holding the lock also means holding the settings and the interface.
+    let _lock = lock::Lock::acquire(&settings.state)?;
     let listener = listen(&settings.socket).await?;
+    let interface = device.map(tun::Interface::create).transpose()?;
+    let mode = match &interface {
+        Some(interface) => service::Mode::Tun(interface.clone()),
+        None => service::Mode::Netstack {
+            proxy_port: settings.proxy_port,
+        },
+    };
     let store = config::Store::open(&settings.state)?;
     let dialer = Arc::new(net::Dialer::new()?);
-    let service = Arc::new(service::Service::new(store, dialer, settings.proxy_port));
+    let service = Arc::new(service::Service::new(store, dialer, mode));
     info!("listening on {}", settings.socket.display());
 
     let starting = service.clone();
     tokio::spawn(async move { starting.auto_connect().await });
 
     let api = proto::daemon::daemon_service_server::DaemonServiceServer::from_arc(service.clone());
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let mut hangup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
     let result = tokio::select! {
         result = Server::builder().add_service(api).serve_with_incoming(accept(listener)) => {
             result.map_err(|e| e.to_string())
         }
+        reason = failure(interface.as_deref()) => Err(reason),
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
         _ = hangup.recv() => Ok(()),
     };
     info!("stopping");
-    service.shut_down().await;
+    let _ = tokio::time::timeout(STOP_LIMIT, service.shut_down()).await;
+    // Also when a task of the session did not end in time.
+    if let Some(interface) = interface {
+        if let Err(error) = interface.configure(None) {
+            warning!("{error}");
+        }
+    }
     let _ = std::fs::remove_file(&settings.socket);
     result
+}
+
+/// Returns once the interface is of no more use. Without one, that never happens.
+async fn failure(interface: Option<&tun::Interface>) -> String {
+    let Some(interface) = interface else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        reason = interface.failed() => reason,
+        Err(reason) = interface.watch() => reason,
+    }
 }
 
 async fn listen(path: &Path) -> Result<UnixListener, String> {
@@ -165,9 +265,9 @@ fn accept(listener: UnixListener) -> impl tokio_stream::Stream<Item = std::io::R
                     continue;
                 }
             };
-            let owner = std::fs::metadata("/proc/self").map(|m| m.uid());
-            match (stream.peer_cred(), owner) {
-                (Ok(peer), Ok(owner)) if peer.uid() == owner || peer.uid() == ROOT => {
+            let owner = unsafe { libc::geteuid() };
+            match stream.peer_cred() {
+                Ok(peer) if peer.uid() == owner || peer.uid() == ROOT => {
                     return Some((Ok(stream), listener));
                 }
                 _ => warning!("refused a connection from another user"),

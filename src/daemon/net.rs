@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
 use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
@@ -159,6 +160,14 @@ impl Backoff {
 
     pub fn reset(&mut self) {
         self.next = self.first;
+    }
+
+    /// Waits before the next attempt, but not once the device moved to another network.
+    pub async fn wait(&mut self, moves: &mut watch::Receiver<u64>) {
+        tokio::select! {
+            _ = tokio::time::sleep(self.delay()) => {}
+            Ok(()) = moves.changed() => self.reset(),
+        }
     }
 
     pub fn delay(&mut self) -> Duration {

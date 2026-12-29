@@ -84,13 +84,17 @@ pub struct Store {
     state: State,
 }
 
+pub fn create_directory(directory: &Path) -> Result<(), String> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .map_err(|e| format!("create {}: {e}", directory.display()))
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self, String> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-            .map_err(|e| format!("create {}: {e}", directory.display()))?;
+        create_directory(directory)?;
         let path = directory.join(FILE_NAME);
         let state = match std::fs::read(&path) {
             // Never replace a damaged file: it holds the identity of this device.

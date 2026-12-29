@@ -1,8 +1,10 @@
 # nb: a NetBird client for Termux, in Rust
 
-Two unofficial Rust programs for reaching a NetBird network from Android without root:
+Two unofficial Rust programs for reaching a NetBird network from Android:
 
 - `nb-daemon` logs in, keeps the encrypted tunnels to your peers, and offers a SOCKS5 proxy.
+  That needs no root. On a rooted device, [tun mode](#tun-mode-every-app-needs-root) gives
+  every app access instead.
 - `nb` controls the daemon. It also works with the official Go daemon.
 
 This is not a NetBird project and is not endorsed by NetBird.
@@ -41,13 +43,14 @@ As the table shows, **downloads into the tablet are about 20 times slower than w
 official daemon**. The first download ran at 1.18 MB/s, the later ones at about 0.07 MB/s, over
 the same relay that Go used at full speed. The cause is not known yet; the way the daemon
 receives TCP data is the suspect. Until that is fixed, this suits SSH, small pages and API
-calls, not large files.
+calls, not large files. Tun mode leaves TCP to Android's kernel, so it may not be affected; that
+has not been measured on the tablet yet.
 
 ## Installing
 
-Android gives Termux no TUN device, so this does **not** put the whole tablet on NetBird.
-Programs reach the NetBird network through a proxy on `127.0.0.1:1080`. For a system-wide
-VPN, use the official NetBird Android app.
+Android gives Termux no TUN device, so without root this does **not** put the whole tablet on
+NetBird. Programs reach the NetBird network through a proxy on `127.0.0.1:1080`. For a
+system-wide VPN without root, use the official NetBird Android app.
 
 It works with NetBird Cloud or a self-hosted server, and was tested with server and peer
 version 0.85.2. Use Termux from F-Droid or GitHub, and run in it:
@@ -95,10 +98,73 @@ name does.
 
 If Android kills the daemon, exclude Termux from battery optimization.
 
+## Tun mode: every app, needs root
+
+On a rooted device the daemon can create a network interface, `nb0`. Then every app reaches your
+peers by their NetBird address, with TCP, UDP and ping, and without proxy settings:
+
+```sh
+NB_MODE=tun netbird-termux      # asks for root through su; Ctrl-C stops it
+nb up                           # in a second session, as before
+nb status                       # shows "Mode: tun" and "Interface: nb0"
+netbird-termux stop             # stops a daemon whose terminal is gone
+```
+
+Login, profiles and settings are shared with the proxy mode, so you can switch between the two
+by restarting the daemon. If the interface cannot be set up, the daemon stops with an error and
+does not fall back to the proxy.
+
+**What is different from the proxy mode:**
+
+- **Peers reach only servers that listen on all addresses** (`0.0.0.0`) or on the NetBird address.
+  The proxy mode also exposes servers on `127.0.0.1`; tun mode does not.
+- **Port 22 no longer leads to 8022.** Run `sshd` without the `ListenAddress` option above and use
+  `ssh -p 8022 <tablet address>`. It is then open to your local network too.
+- **There is no SOCKS5 proxy**, and `NB_SOCKS5_LISTENER_PORT` has no effect.
+- **Addresses only, no peer names**: the DNS settings of Android stay as they are.
+- **No networks behind other peers and no exit nodes**, only the peers themselves.
+
+**What it changes on the device:** the interface, one routing table (900) and one routing rule
+for the NetBird range, placed before Android's own rules. The default route and Android's rules are
+not touched. If something removes the rule, it comes back within a second or so, more slowly if
+that happens again and again. Everything is removed when the daemon stops. After `kill -9` only the
+rule is left, which does nothing on its own and is cleaned up at the next start.
+
+**Security:** the daemon starts as root, opens the TUN device, and then continues as Termux's own
+user with a single privilege, managing network interfaces. Your files stay yours. Peers get in only
+as far as the access policies in your NetBird dashboard allow, for TCP, UDP and ping; anything else
+is dropped, except answers to connections that apps on the device opened.
+
+Things to know:
+
+- The rule comes before that of another active VPN app, for the NetBird range only.
+- NetBird ranges lie in `100.64.0.0/10`, which some mobile carriers use too. If something of your
+  carrier lies in your NetBird range, it cannot be reached while connected.
+- Needs kernel 4.18 or newer.
+
+`nb-tun-check <peer address> [TCP port] [UDP echo port]` tests all this on your device, step by
+step. It needs `pkg install socat curl`.
+
+## Updating, and going back
+
+Stop the daemon first (Ctrl-C), then install the new version as above. The previous version, 0.4.0,
+reads the same settings:
+
+```sh
+netbird-termux stop
+cd ~ && rm -rf nb-termux nb-termux-0.4.0.tar.gz
+curl -L -o nb-termux-0.4.0.tar.gz https://github.com/amryyahya/netbird-cli-rs/releases/download/v0.4.0/nb-termux.tar.gz
+tar -xzf nb-termux-0.4.0.tar.gz && bash nb-termux/install.sh
+rm -f $PREFIX/bin/nb-tun-check
+unset NB_MODE && netbird-termux
+```
+
 ## What the daemon does and does not do
 
 It reaches peers by address or name, routed networks, domain routes, and exit nodes, and it
 uses the name servers configured in NetBird. After a restart it reconnects by itself.
+
+This is about the proxy mode; [tun mode](#tun-mode-every-app-needs-root) differs as listed there.
 
 - **TCP only**, through the proxy. No UDP, and no ping from the tablet to others.
 - **Incoming: only TCP and ping**, as described above.
@@ -118,6 +184,7 @@ The device registers as a new peer. An identity from the official daemon is not 
 
 | Variable | Default |
 | --- | --- |
+| `NB_MODE` | `netstack`, the proxy; or `tun` |
 | `NB_SOCKS5_LISTENER_PORT` | `1080` |
 | `NB_DAEMON_ADDR` | `unix://$PREFIX/var/run/netbird.sock` |
 | `NB_STATE_DIR` | `$PREFIX/var/lib/netbird`; holds the private keys, readable only by you |

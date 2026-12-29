@@ -1,6 +1,6 @@
 [package]
 name = "netbird-cli-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Unofficial NetBird command line client and userspace daemon in Rust"
 publish = false
