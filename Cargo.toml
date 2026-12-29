@@ -1,6 +1,6 @@
 [package]
 name = "netbird-cli-rs"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Unofficial NetBird command line client and userspace daemon in Rust"
 publish = false
@@ -24,9 +24,11 @@ futures-util = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+is = { version = "0.12.1", default-features = false }
 prost = "0.13"
 prost-types = "0.13"
 rand = "0.8"
+ring = "0.17"
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -3,6 +3,7 @@
 use crate::config::{Profile, Store};
 use crate::crypto::Key;
 use crate::engine::{Phase, Session, Transport};
+use crate::ice::DirectPath;
 use crate::log::info;
 use crate::management::{needs_login, parse_server, Management, VERSION};
 use crate::net::Dialer;
@@ -324,6 +325,7 @@ struct Changes {
     disable_auto_connect: Option<bool>,
     disable_client_routes: Option<bool>,
     block_inbound: Option<bool>,
+    force_relay: Option<bool>,
     mtu: Option<i64>,
 }
 
@@ -370,6 +372,9 @@ impl Changes {
             if let Some(value) = self.block_inbound {
                 profile.block_inbound = value;
             }
+            if let Some(value) = self.force_relay {
+                profile.force_relay = value;
+            }
             if mtu.is_some() {
                 profile.mtu = mtu;
             }
@@ -387,7 +392,6 @@ fn unsupported(request: &pb::SetConfigRequest) -> Option<&'static str> {
             request.disable_server_routes == off,
             "routing for other peers",
         ),
-        (request.force_relay == off, "direct connections"),
         (request.disable_ipv6 == off, "IPv6"),
         (request.disable_dns == off, "changing the system DNS"),
         (request.wireguard_port.is_some(), "a WireGuard port"),
@@ -425,26 +429,42 @@ fn full_status(session: &Session) -> pb::FullStatus {
     let mut peers: Vec<pb::PeerState> = session
         .peer_statuses()
         .into_iter()
-        .map(|peer| pb::PeerState {
-            ip: peer.about.ip.to_string(),
-            pub_key: peer.key.to_string(),
-            fqdn: peer.about.name,
-            conn_status: peer.state.into(),
-            conn_status_update: Some(peer.changed_at.into()),
-            relayed: peer.relay.is_some(),
-            relay_address: peer.relay.unwrap_or_default(),
-            last_wireguard_handshake: peer
-                .handshake_age
-                .and_then(|age| SystemTime::now().checked_sub(age))
-                .map(Into::into),
-            bytes_rx: peer.received as i64,
-            bytes_tx: peer.sent as i64,
-            networks: session.with_routes(|r| r.networks_of(peer.key)),
-            ..Default::default()
+        .map(|peer| {
+            let path = peer.direct.as_ref();
+            let direct = |read: fn(&DirectPath) -> String| path.map(read).unwrap_or_default();
+            pb::PeerState {
+                ip: peer.about.ip.to_string(),
+                pub_key: peer.key.to_string(),
+                fqdn: peer.about.name,
+                conn_status: peer.state.into(),
+                conn_status_update: Some(peer.changed_at.into()),
+                relayed: peer.direct.is_none() && peer.relay.is_some(),
+                local_ice_candidate_type: direct(|path| path.local_kind.into()),
+                remote_ice_candidate_type: direct(|path| path.remote_kind.into()),
+                local_ice_candidate_endpoint: direct(|path| path.local.to_string()),
+                remote_ice_candidate_endpoint: direct(|path| path.remote.to_string()),
+                relay_address: peer.relay.unwrap_or_default(),
+                last_wireguard_handshake: peer
+                    .handshake_age
+                    .and_then(|age| SystemTime::now().checked_sub(age))
+                    .map(Into::into),
+                bytes_rx: peer.received as i64,
+                bytes_tx: peer.sent as i64,
+                networks: session.with_routes(|r| r.networks_of(peer.key)),
+                ..Default::default()
+            }
         })
         .collect();
     peers.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
     let relays = session.relay_statuses().into_iter();
+    // The official client lists STUN servers among the relays too.
+    let stuns = session.stun_statuses().into_iter();
+    let stuns = stuns.map(|stun| pb::RelayState {
+        uri: stun.url,
+        available: stun.error.is_none(),
+        error: stun.error.unwrap_or_default().into(),
+        ..Default::default()
+    });
     pb::FullStatus {
         management_state: Some(pb::ManagementState {
             url: management.url,
@@ -469,6 +489,7 @@ fn full_status(session: &Session) -> pb::FullStatus {
                 error: if available { "" } else { "not connected" }.into(),
                 transport: if available { "ws" } else { "" }.into(),
             })
+            .chain(stuns)
             .collect(),
         peers,
         ..Default::default()
@@ -600,6 +621,7 @@ impl DaemonService for Service {
             disable_auto_connect: request.disable_auto_connect,
             disable_client_routes: request.disable_client_routes,
             block_inbound: request.block_inbound,
+            force_relay: request.force_relay,
             mtu: request.mtu,
         };
         changes.apply(&mut control.store, &id)?;
@@ -811,6 +833,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(unsupported(&harmless), None);
+        let direct = pb::SetConfigRequest {
+            force_relay: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(unsupported(&direct), None);
         let sharing = pb::SetConfigRequest {
             block_lan_access: Some(false),
             ..Default::default()

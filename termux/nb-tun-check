@@ -76,6 +76,8 @@ fi
 
 echo "== From this device to the peer"
 check "ping" ping -c 3 -W 2 "$peer"
+echo "      peers connected directly: $(nb status -d | grep -c 'Connection type: P2P')," \
+  "through a relay: $(nb status -d | grep -c 'Connection type: Relayed')"
 if [ -n "$tcp_port" ]; then
   check "TCP to port $tcp_port" socat -u /dev/null "TCP:$peer:$tcp_port,connect-timeout=5"
   if command -v termux-open-url >/dev/null; then

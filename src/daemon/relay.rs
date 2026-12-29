@@ -84,6 +84,16 @@ impl Drop for RelayConn {
 }
 
 impl RelayConn {
+    #[cfg(test)]
+    pub fn unconnected(address: &str) -> Self {
+        Self {
+            address: address.into(),
+            out: mpsc::channel(1).0,
+            online: watch::Sender::default(),
+            closed: CancellationToken::new(),
+        }
+    }
+
     /// Drops the packet when the connection is congested, as a network would.
     pub fn send(&self, to: &PeerId, packet: &[u8]) {
         let mut message = BytesMut::with_capacity(HEADER_LEN + PEER_ID_LEN + packet.len());

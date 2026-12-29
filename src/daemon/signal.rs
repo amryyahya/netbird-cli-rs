@@ -3,7 +3,8 @@
 
 use crate::config::Profile;
 use crate::crypto::{Key, SealedChannel};
-use crate::engine::{Link, Peer, PeerEvent, Session};
+use crate::engine::{Invitation, Link, Peer, PeerMessage, Session};
+use crate::ice::Terms;
 use crate::log::{debug, info};
 use crate::net::{Backoff, Dialer, Server};
 use crate::proto::signalexchange::{
@@ -209,7 +210,9 @@ impl Signal {
             return;
         };
         match open(&peer.channel, from, &message.body) {
-            Ok(event) => event.into_iter().for_each(|event| peer.notify(event)),
+            Ok(message) => message
+                .into_iter()
+                .for_each(|m| session.receive_signal(&peer, m)),
             Err(error) => debug!("dropping a signal message from {from}: {error}"),
         }
     }
@@ -219,7 +222,7 @@ fn open(
     channel: &SealedChannel,
     from: Key,
     body: &[u8],
-) -> Result<Option<PeerEvent>, &'static str> {
+) -> Result<Option<PeerMessage>, &'static str> {
     let body: Body = channel.open(body)?;
     // Both sides share one key, so a message of ours could be sent back to us.
     if body.sender_key.as_ref().is_some_and(|key| *key != from.0) {
@@ -227,11 +230,19 @@ fn open(
     }
     let kind = Type::try_from(body.r#type).map_err(|_| "its type is unknown")?;
     Ok(match kind {
-        Type::Offer => Some(PeerEvent::Offer(body.relay_server_address)),
-        Type::Answer => Some(PeerEvent::Answer(body.relay_server_address)),
-        Type::GoIdle => Some(PeerEvent::WentIdle),
-        Type::Candidate | Type::Mode | Type::Heartbeat => None,
+        Type::Offer => Some(PeerMessage::Offer(invitation(body))),
+        Type::Answer => Some(PeerMessage::Answer(invitation(body))),
+        Type::Candidate => Some(PeerMessage::Candidate(body.payload)),
+        Type::GoIdle => Some(PeerMessage::WentIdle),
+        Type::Mode | Type::Heartbeat => None,
     })
+}
+
+fn invitation(body: Body) -> Invitation {
+    Invitation {
+        terms: Terms::read(&body),
+        relay: body.relay_server_address,
+    }
 }
 
 #[cfg(test)]
@@ -252,7 +263,9 @@ mod tests {
             ..Default::default()
         };
         let offer = open(&at_a, b_key, &at_a.seal(&body(b_key, 0)));
-        assert!(matches!(offer, Ok(Some(PeerEvent::Offer(Some(a)))) if a == "rel://r"));
+        assert!(
+            matches!(offer, Ok(Some(PeerMessage::Offer(Invitation { relay: Some(a), terms: None }))) if a == "rel://r")
+        );
         assert!(open(&at_a, b_key, &at_a.seal(&body(a_key, 0))).is_err());
         assert!(open(&at_a, b_key, &at_a.seal(&body(b_key, 99))).is_err());
     }

@@ -43,8 +43,9 @@ As the table shows, **downloads into the tablet are about 20 times slower than w
 official daemon**. The first download ran at 1.18 MB/s, the later ones at about 0.07 MB/s, over
 the same relay that Go used at full speed. The cause is not known yet; the way the daemon
 receives TCP data is the suspect. Until that is fixed, this suits SSH, small pages and API
-calls, not large files. Tun mode leaves TCP to Android's kernel and is much faster: about
-0.7 MB/s on the same tablet, through a relay.
+calls, not large files. Tun mode leaves TCP to Android's kernel and is much faster: on the same
+tablet about 0.7 MB/s through a relay, and 2.1 to 2.8 MB/s over a direct connection, which is as
+fast as its Wi-Fi gets without NetBird.
 
 ## Installing
 
@@ -98,6 +99,27 @@ name does.
 
 If Android kills the daemon, exclude Termux from battery optimization.
 
+## Direct connections
+
+Since 0.6.0 the daemon connects to peers directly where the networks allow it, in both modes, as
+the official client does. Each connection starts through a NetBird relay and moves to the direct
+path once one is found, usually within a few seconds. If that path breaks, traffic returns to
+the relay after about 8 seconds; open connections survive this. `nb status -d` shows `P2P` or
+`Relayed` for each peer.
+
+- **It stays relayed** where a direct path cannot be found: behind some strict routers, on some
+  mobile networks, on Wi-Fi that keeps its devices apart, and where UDP is blocked. The daemon
+  tries again after 5 seconds, then ever more rarely, up to once an hour, and at once when the
+  network changes in tun mode.
+- **Your peers learn the local and public IP address** of the device, and the STUN servers named
+  by your NetBird server see the public one.
+- **It keeps the network a little busier**: a direct path is checked every few seconds. On the
+  tablet above, idle CPU use with two peers was 0.53% of one core, and 0.47% with 0.5.0.
+- `nb down`, then `nb up --force-relay` uses relays only, and `--force-relay=false` allows direct
+  connections again. `NB_FORCE_RELAY=true netbird-termux` does it for one run of the daemon.
+- It uses UDP port 51820, or a free one if that is taken. IPv4 only, no TURN servers, and no
+  port mapping on the router.
+
 ## Tun mode: every app, needs root
 
 On a rooted device the daemon can create a network interface, `nb0`. Then every app reaches your
@@ -147,16 +169,15 @@ step. It needs `pkg install socat curl`.
 
 ## Updating, and going back
 
-Stop the daemon first (Ctrl-C), then install the new version as above. The previous version, 0.4.0,
-reads the same settings:
+Stop the daemon first (Ctrl-C), then install the new version as above. The previous version, 0.5.0,
+reads the same settings, and always uses relays:
 
 ```sh
 netbird-termux stop
-cd ~ && rm -rf nb-termux nb-termux-0.4.0.tar.gz
-curl -L -o nb-termux-0.4.0.tar.gz https://github.com/amryyahya/netbird-cli-rs/releases/download/v0.4.0/nb-termux.tar.gz
-tar -xzf nb-termux-0.4.0.tar.gz && bash nb-termux/install.sh
-rm -f $PREFIX/bin/nb-tun-check
-unset NB_MODE && netbird-termux
+cd ~ && rm -rf nb-termux nb-termux-0.5.0.tar.gz
+curl -L -o nb-termux-0.5.0.tar.gz https://github.com/amryyahya/netbird-cli-rs/releases/download/v0.5.0/nb-termux.tar.gz
+tar -xzf nb-termux-0.5.0.tar.gz && bash nb-termux/install.sh
+netbird-termux                  # with NB_MODE=tun in front, if you use tun mode
 ```
 
 ## What the daemon does and does not do
@@ -168,8 +189,8 @@ This is about the proxy mode; [tun mode](#tun-mode-every-app-needs-root) differs
 
 - **TCP only**, through the proxy. No UDP, and no ping from the tablet to others.
 - **Incoming: only TCP and ping**, as described above.
-- **Always through a NetBird relay**, never directly between peers, so expect more delay
-  and less speed than the official client. Traffic stays encrypted end to end.
+- **Directly to peers where possible**, otherwise through a NetBird relay; see
+  [Direct connections](#direct-connections). Traffic is encrypted end to end either way.
 - **IPv4 only** inside the NetBird network.
 - Peers that insist on Rosenpass or ML-KEM (post-quantum) keys cannot be reached.
 - No NetBird SSH server; Termux's is used instead. No port forwarding, and no posture checks
@@ -186,6 +207,7 @@ The device registers as a new peer. An identity from the official daemon is not 
 | --- | --- |
 | `NB_MODE` | `netstack`, the proxy; or `tun` |
 | `NB_SOCKS5_LISTENER_PORT` | `1080` |
+| `NB_FORCE_RELAY` | `false`; `true` never connects to peers directly |
 | `NB_DAEMON_ADDR` | `unix://$PREFIX/var/run/netbird.sock` |
 | `NB_STATE_DIR` | `$PREFIX/var/lib/netbird`; holds the private keys, readable only by you |
 | `NB_LOG_LEVEL` | `info`; `debug` also logs peer names and addresses |

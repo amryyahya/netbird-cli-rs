@@ -32,6 +32,8 @@ pub struct Profile {
     #[serde(default)]
     pub block_inbound: bool,
     #[serde(default)]
+    pub force_relay: bool,
+    #[serde(default)]
     pub mtu: Option<u16>,
     /// Whether Management has accepted this device, so connecting at startup makes sense.
     #[serde(default)]
@@ -41,7 +43,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    fn new(id: String, name: String) -> Self {
+    pub fn new(id: String, name: String) -> Self {
         Self {
             id,
             name,
@@ -52,6 +54,7 @@ impl Profile {
             disable_auto_connect: false,
             disable_client_routes: false,
             block_inbound: false,
+            force_relay: false,
             mtu: None,
             registered: false,
             selection: Selection::default(),

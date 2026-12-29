@@ -9,9 +9,11 @@
 
 mod config;
 mod crypto;
+mod direct;
 mod dns;
 mod engine;
 mod firewall;
+mod ice;
 mod inbound;
 mod lock;
 mod log;

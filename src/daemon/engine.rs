@@ -2,10 +2,12 @@
 
 use crate::config::Profile;
 use crate::crypto::{Key, SealedChannel};
+use crate::direct::{Direct, Sources, StunStatus};
 use crate::dns::{self, Family};
 use crate::firewall::{Ends, Firewall};
+use crate::ice::{is_controlling, DirectPath, Terms};
 use crate::inbound::{self, Access, Kind};
-use crate::log::{debug, info};
+use crate::log::{debug, info, warning};
 use crate::management::{needs_login, Management, VERSION};
 use crate::net::{Backoff, Dialer, Server};
 use crate::proto::management::{
@@ -19,17 +21,22 @@ use crate::socks;
 use crate::stack::{OverlayStream, Stack, DEFAULT_MTU};
 use crate::tun::{self, Interface};
 use boringtun::noise::{Tunn, TunnResult};
+use futures_util::future::{BoxFuture, FutureExt};
+use paths::{PeerIce, Way};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::time::{sleep_until, timeout, Instant};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::Status;
 
+mod paths;
+
+const ENV_FORCE_RELAY: &str = "NB_FORCE_RELAY";
 const KEEPALIVE_SECS: u16 = 25;
 const TIMER_TICK: Duration = Duration::from_secs(1);
 /// Twice the longest WireGuard handshake interval, less a margin: the path is dead.
@@ -39,6 +46,11 @@ const FIRST_HANDSHAKE_LIMIT: Duration = Duration::from_secs(60);
 /// WireGuard would wait five seconds to repeat it.
 const EAGER_HANDSHAKES: Duration = Duration::from_secs(5);
 const MIN_OFFER_INTERVAL: Duration = Duration::from_secs(2);
+/// How long to wait before looking for a direct path again, after losing one and after not
+/// finding any.
+const LOST_RETRY: Duration = Duration::from_secs(1);
+const FIRST_DIRECT_RETRY: Duration = Duration::from_secs(5);
+const LAST_DIRECT_RETRY: Duration = Duration::from_secs(3600);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,8 +95,24 @@ pub struct Link {
     pub error: String,
 }
 
-pub enum PeerEvent {
+/// What a peer says through the Signal service.
+pub enum PeerMessage {
+    Offer(Invitation),
+    Answer(Invitation),
+    /// An address where the peer may be reachable.
+    Candidate(String),
+    WentIdle,
+}
+
+pub struct Invitation {
     /// The relay address the peer can be met at, if it has one.
+    pub relay: Option<String>,
+    /// Missing if the peer does not look for a direct path.
+    pub terms: Option<Terms>,
+}
+
+enum PeerEvent {
+    /// With the relay address of the peer.
     Offer(Option<String>),
     Answer(Option<String>),
     WentIdle,
@@ -101,11 +129,16 @@ pub struct Peer {
     path: Mutex<PeerPath>,
     pub about: Mutex<PeerAbout>,
     events: mpsc::Sender<PeerEvent>,
+    direct: Option<Arc<Direct>>,
+    ice: Mutex<PeerIce>,
+    /// Tells the task of this peer that its direct path changed.
+    direct_changed: Notify,
     removed: CancellationToken,
 }
 
 struct PeerPath {
-    relay: Option<Arc<RelayConn>>,
+    way: Way,
+    /// Since when there is a way, or none.
     changed: Instant,
     changed_at: SystemTime,
     idle: bool,
@@ -124,34 +157,116 @@ pub struct PeerStatus {
     pub state: &'static str,
     pub changed_at: SystemTime,
     pub relay: Option<String>,
+    pub direct: Option<DirectPath>,
     pub handshake_age: Option<Duration>,
     pub sent: usize,
     pub received: usize,
 }
 
 impl Peer {
-    pub fn notify(&self, event: PeerEvent) {
+    fn new(
+        profile: &Profile,
+        direct: Option<Arc<Direct>>,
+        key: Key,
+        about: PeerAbout,
+    ) -> Option<(Arc<Self>, mpsc::Receiver<PeerEvent>)> {
+        let secret = profile.secret();
+        let channel = SealedChannel::new(&secret, key)?;
+        let tunnel = Tunn::new(
+            secret,
+            key.0.into(),
+            profile.preshared(),
+            Some(KEEPALIVE_SECS),
+            // boringtun keeps the low 8 bits for its sessions.
+            rand::random::<u32>() >> 8,
+            None,
+        );
+        let (events, receiver) = mpsc::channel(8);
+        let peer = Self {
+            key,
+            id: peer_id(key),
+            channel,
+            tunnel: Mutex::new(tunnel),
+            path: Mutex::new(PeerPath {
+                way: Way::default(),
+                changed: Instant::now(),
+                changed_at: SystemTime::now(),
+                idle: false,
+            }),
+            about: Mutex::new(about),
+            events,
+            direct,
+            ice: Mutex::default(),
+            direct_changed: Notify::new(),
+            removed: CancellationToken::new(),
+        };
+        Some((Arc::new(peer), receiver))
+    }
+
+    fn notify(&self, event: PeerEvent) {
         // A full queue means the task is already busy with this peer.
         let _ = self.events.try_send(event);
     }
 
-    fn relay(&self) -> Option<Arc<RelayConn>> {
-        self.path.lock().expect("path lock").relay.clone()
+    fn way(&self) -> Way {
+        self.path.lock().expect("path lock").way.clone()
     }
 
-    fn set_path(&self, relay: Option<Arc<RelayConn>>, idle: bool) {
+    fn relay(&self) -> Option<Arc<RelayConn>> {
+        self.path.lock().expect("path lock").way.relay.clone()
+    }
+
+    fn direct_path(&self) -> Option<DirectPath> {
+        self.path.lock().expect("path lock").way.direct.clone()
+    }
+
+    /// Changes the path and returns whether it is the first one to the peer.
+    fn change_path(&self, change: impl FnOnce(&mut PeerPath)) -> bool {
         let mut path = self.path.lock().expect("path lock");
-        *path = PeerPath {
-            relay,
-            changed: Instant::now(),
-            changed_at: SystemTime::now(),
-            idle,
-        };
+        let before = path.way.exists();
+        change(&mut path);
+        let exists = path.way.exists();
+        path.changed_at = SystemTime::now();
+        if exists != before {
+            path.changed = Instant::now();
+        }
+        exists && !before
+    }
+
+    fn set_relay(&self, relay: Option<Arc<RelayConn>>, idle: bool) {
+        let replaces = relay.is_some();
+        let first = self.change_path(|path| {
+            path.way.relay = relay;
+            path.idle = idle;
+            if replaces && path.way.direct.is_none() {
+                path.changed = Instant::now();
+            }
+        });
+        if first {
+            self.start_handshake();
+        }
+    }
+
+    fn set_direct(&self, direct: Option<DirectPath>) {
+        if self.direct_path() == direct {
+            return;
+        }
+        if self.change_path(|path| path.way.direct = direct) {
+            self.start_handshake();
+        }
+        self.direct_changed.notify_one();
     }
 
     fn transmit(&self, packet: &[u8]) {
-        match self.relay() {
+        let way = self.way();
+        if let (Some(path), Some(direct)) = (&way.direct, &self.direct) {
+            if direct.send(packet, path.remote) {
+                return;
+            }
+        }
+        match way.relay {
             Some(relay) => relay.send(&self.id, packet),
+            None if way.direct.is_some() => {}
             None => self.notify(PeerEvent::Wanted),
         }
     }
@@ -178,7 +293,7 @@ impl Peer {
         let mut buffer = [0u8; TUNNEL_BUFFER];
         let since = {
             let path = self.path.lock().expect("path lock");
-            if path.relay.is_none() {
+            if !path.way.exists() {
                 return;
             }
             path.changed.elapsed()
@@ -209,13 +324,14 @@ impl Peer {
         PeerStatus {
             key: self.key,
             about: self.about.lock().expect("about lock").clone(),
-            state: match (&path.relay, path.idle) {
-                (Some(_), _) => "Connected",
-                (None, true) => "Idle",
-                (None, false) => "Connecting",
+            state: match (path.way.exists(), path.idle) {
+                (true, _) => "Connected",
+                (false, true) => "Idle",
+                (false, false) => "Connecting",
             },
             changed_at: path.changed_at,
-            relay: path.relay.as_ref().map(|relay| relay.address.clone()),
+            relay: path.way.relay.as_ref().map(|r| r.address.clone()),
+            direct: path.way.direct.clone(),
             handshake_age,
             sent,
             received,
@@ -240,6 +356,12 @@ pub struct Session {
     /// Counts how often the device moved to another network, as far as that is noticed.
     moves: watch::Sender<u64>,
     relays: Relays,
+    /// Missing if this device only uses relays.
+    direct: Option<Arc<Direct>>,
+    /// Which peers the packets from an address may belong to.
+    sources: Sources<Key>,
+    /// Set when the checks of a negotiation may be due earlier than planned.
+    ice_changed: Notify,
     pub signal: Signal,
     peers: RwLock<Peers>,
     routes: RwLock<Routes>,
@@ -298,6 +420,9 @@ impl Session {
             overlay,
             moves: watch::Sender::new(0),
             relays: Relays::new(dialer.clone(), public, packets),
+            direct: open_direct(&profile),
+            sources: Sources::default(),
+            ice_changed: Notify::new(),
             signal: Signal::new(dialer.clone(), &profile),
             peers: RwLock::default(),
             routes: RwLock::new(Routes::new(profile.selection.clone())),
@@ -328,6 +453,13 @@ impl Session {
         session.spawn(async move { s.send_packets().await });
         let s = session.clone();
         session.spawn(async move { s.run_timers().await });
+        if let Some(direct) = session.direct.clone() {
+            session.spawn(async move { direct.discover().await });
+            let s = session.clone();
+            session.spawn(async move { s.receive_direct().await });
+            let s = session.clone();
+            session.spawn(async move { s.run_checks().await });
+        }
         if let Some(proxy) = proxy {
             let s = session.clone();
             session.spawn(async move { socks::serve(proxy, s).await });
@@ -363,6 +495,7 @@ impl Session {
         if let Overlay::Tun { interface, .. } = &self.overlay {
             let mut moves = interface.moves();
             while moves.changed().await.is_ok() {
+                self.forget_directions();
                 self.moves.send_modify(|count| *count += 1);
             }
         }
@@ -465,6 +598,9 @@ impl Session {
                 Err(error) => info!("ignoring the relay settings: {error}"),
             }
         }
+        if let Some(direct) = self.direct.as_ref().filter(|_| !config.stuns.is_empty()) {
+            direct.set_servers(config.stuns.iter().map(|stun| stun.uri.clone()));
+        }
         if let Some(signal) = &config.signal {
             let tls = signal.protocol() == Protocol::Https;
             match parse_authority(&signal.uri, tls) {
@@ -552,7 +688,9 @@ impl Session {
                     *peer.about.lock().expect("about lock") = about;
                     continue;
                 }
-                let Some((peer, events)) = self.new_peer(key, about) else {
+                let Some((peer, events)) =
+                    Peer::new(&self.profile, self.direct.clone(), key, about)
+                else {
                     info!("ignoring a peer with an unusable key");
                     continue;
                 };
@@ -570,44 +708,11 @@ impl Session {
                 removed
                     .run_until_cancelled(session.maintain_peer(&peer, events))
                     .await;
-                peer.set_path(None, false);
+                peer.end_negotiation();
+                peer.set_relay(None, false);
+                session.forget_sources(peer.key);
             });
         }
-    }
-
-    fn new_peer(
-        &self,
-        key: Key,
-        about: PeerAbout,
-    ) -> Option<(Arc<Peer>, mpsc::Receiver<PeerEvent>)> {
-        let secret = self.profile.secret();
-        let channel = SealedChannel::new(&secret, key)?;
-        let tunnel = Tunn::new(
-            secret,
-            key.0.into(),
-            self.profile.preshared(),
-            Some(KEEPALIVE_SECS),
-            // boringtun keeps the low 8 bits for its sessions.
-            rand::random::<u32>() >> 8,
-            None,
-        );
-        let (events, receiver) = mpsc::channel(8);
-        let peer = Peer {
-            key,
-            id: peer_id(key),
-            channel,
-            tunnel: Mutex::new(tunnel),
-            path: Mutex::new(PeerPath {
-                relay: None,
-                changed: Instant::now(),
-                changed_at: SystemTime::now(),
-                idle: false,
-            }),
-            about: Mutex::new(about),
-            events,
-            removed: CancellationToken::new(),
-        };
-        Some((Arc::new(peer), receiver))
     }
 
     pub fn peer(&self, key: Key) -> Option<Arc<Peer>> {
@@ -620,25 +725,68 @@ impl Session {
     }
 
     fn is_connected(&self, key: Key) -> bool {
-        self.peer(key).is_some_and(|peer| peer.relay().is_some())
+        self.peer(key).is_some_and(|peer| peer.way().exists())
+    }
+
+    /// Takes a message of the Signal service. Candidates only make sense after the offer
+    /// or answer before them, so those have to be handled here and in order.
+    pub fn receive_signal(&self, peer: &Arc<Peer>, message: PeerMessage) {
+        match message {
+            PeerMessage::Offer(invitation) => {
+                self.negotiate(peer, invitation.terms.as_ref());
+                peer.notify(PeerEvent::Offer(invitation.relay));
+            }
+            PeerMessage::Answer(invitation) => {
+                self.negotiate(peer, invitation.terms.as_ref());
+                peer.notify(PeerEvent::Answer(invitation.relay));
+            }
+            PeerMessage::Candidate(text) => self.add_candidate(peer, &text),
+            PeerMessage::WentIdle => peer.notify(PeerEvent::WentIdle),
+        }
     }
 
     /// Keeps a path to one peer: offers to meet at a relay until it answers, and starts
-    /// over when the path breaks.
+    /// over when the path breaks. Offers also ask for a direct path, so while there is none
+    /// they go on at a slower pace.
     async fn maintain_peer(&self, peer: &Peer, mut events: mpsc::Receiver<PeerEvent>) {
         let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(45));
+        let mut direct_backoff = Backoff::new(FIRST_DIRECT_RETRY, LAST_DIRECT_RETRY);
+        let mut moves = self.moves.subscribe();
         let mut idle = false;
         let mut last_offer = None::<Instant>;
         let mut next_offer = Instant::now();
+        let mut next_direct = None::<Instant>;
+        let mut was_direct = false;
+        // Meeting takes a while if the peer is not at the relay yet.
+        let mut meeting: BoxFuture<()> = std::future::pending().boxed();
+        let mut meeting_at = None::<String>;
         loop {
-            let relay = peer.relay();
+            let way = peer.way();
+            let (has_relay, is_direct) = (way.relay.is_some(), way.direct.is_some());
+            if has_relay {
+                backoff.reset();
+            }
+            if is_direct {
+                direct_backoff.reset();
+                next_direct = None;
+            } else if was_direct {
+                next_direct = Some(Instant::now() + LOST_RETRY);
+            }
+            was_direct = is_direct;
+            let wants_direct = has_relay && !is_direct && peer.needs_negotiation();
+            if wants_direct && next_direct.is_none() {
+                next_direct = Some(Instant::now() + direct_backoff.delay());
+            }
+            let due = match (has_relay, next_direct.filter(|_| wants_direct)) {
+                (true, due) => due,
+                (false, _) => Some(next_offer),
+            };
             let lost = async {
-                match &relay {
+                match &way.relay {
                     Some(relay) => relay.lost(&peer.id).await,
                     None => std::future::pending().await,
                 }
             };
-            let disconnected = relay.is_none();
             tokio::select! {
                 event = events.recv() => match event {
                     None => return,
@@ -647,19 +795,28 @@ impl Session {
                         if let Err(error) = self.signal_peer(peer, Type::Answer).await {
                             debug!("answer {}: {error}", peer.key);
                         }
-                        self.meet(peer, address).await;
+                        if meeting_at.is_none() || meeting_at != address {
+                            meeting_at.clone_from(&address);
+                            meeting = self.meet(peer, address).boxed();
+                        }
                         next_offer = Instant::now() + backoff.delay();
                     }
                     Some(PeerEvent::Answer(address)) => {
                         idle = false;
-                        self.meet(peer, address).await;
+                        if meeting_at.is_none() || meeting_at != address {
+                            meeting_at.clone_from(&address);
+                            meeting = self.meet(peer, address).boxed();
+                        }
                     }
                     Some(PeerEvent::WentIdle) => {
                         idle = true;
-                        peer.set_path(None, true);
+                        meeting = std::future::pending().boxed();
+                        meeting_at = None;
+                        peer.end_negotiation();
+                        peer.set_relay(None, true);
                     }
                     Some(PeerEvent::Wanted) => {
-                        if disconnected {
+                        if !way.exists() {
                             idle = false;
                             let earliest = last_offer.map(|at| at + MIN_OFFER_INTERVAL);
                             let earliest = earliest.unwrap_or(next_offer);
@@ -668,37 +825,61 @@ impl Session {
                     }
                     Some(PeerEvent::Stale) => {
                         debug!("no handshake with {}, reconnecting", peer.key);
-                        peer.set_path(None, false);
+                        peer.end_negotiation();
+                        peer.set_relay(None, false);
                         next_offer = Instant::now();
                     }
                 },
+                _ = &mut meeting => {
+                    meeting = std::future::pending().boxed();
+                    meeting_at = None;
+                }
+                _ = peer.direct_changed.notified() => {}
+                Ok(()) = moves.changed() => {
+                    direct_backoff.reset();
+                    next_direct = Some(Instant::now() + LOST_RETRY);
+                }
                 _ = lost => {
                     debug!("lost {}", peer.key);
-                    peer.set_path(None, false);
-                    backoff.reset();
+                    peer.set_relay(None, false);
+                    // The network may have changed, which only tun mode notices itself.
+                    direct_backoff.reset();
                     next_offer = Instant::now() + backoff.delay();
                 }
-                _ = sleep_until(next_offer), if disconnected && !idle => {
+                _ = sleep_until(due.unwrap_or(next_offer)), if due.is_some() && !idle => {
                     last_offer = Some(Instant::now());
                     match self.signal_peer(peer, Type::Offer).await {
-                        Ok(()) => next_offer = Instant::now() + backoff.delay(),
+                        Ok(()) => {
+                            next_offer = Instant::now() + backoff.delay();
+                            next_direct = Some(Instant::now() + direct_backoff.delay());
+                        }
                         // Signal or the relay is still starting.
-                        Err(_) => next_offer = Instant::now() + MIN_OFFER_INTERVAL / 2,
+                        Err(_) => {
+                            next_offer = Instant::now() + MIN_OFFER_INTERVAL / 2;
+                            next_direct = Some(next_offer);
+                        }
                     }
                 }
-            }
-            if peer.relay().is_some() {
-                backoff.reset();
             }
         }
     }
 
     async fn signal_peer(&self, peer: &Peer, kind: Type) -> Result<(), String> {
         let home = self.relays.home().ok_or("not connected to a relay")?;
+        let (payload, session_id, port) = match &self.direct {
+            Some(direct) => {
+                let terms = peer.terms();
+                let session = terms.session.map(Vec::from);
+                (terms.payload(), session, direct.port())
+            }
+            // Empty credentials ask the peer to use the relay only.
+            None => (":".into(), None, 0),
+        };
         let body = Body {
             r#type: kind.into(),
-            // ICE user name and password. Empty ones ask the peer to use the relay only.
-            payload: ":".into(),
+            payload,
+            session_id,
+            wg_listen_port: port.into(),
             net_bird_version: VERSION.into(),
             relay_server_address: Some(home.address.clone()),
             sender_key: Some(self.public.0.to_vec()),
@@ -720,7 +901,7 @@ impl Session {
             .ok_or("the peer has no relay")?;
         // Both sides have to choose the same relay: the one of the peer whose encoded key
         // sorts higher.
-        let address = if self.public.to_string() > peer.key.to_string() {
+        let address = if is_controlling(self.public, peer.key) {
             self.relays
                 .home()
                 .ok_or("not connected to a relay")?
@@ -737,8 +918,7 @@ impl Session {
         }
         let relay = self.relays.at(&address).await?;
         relay.wait_online(&peer.id).await?;
-        peer.set_path(Some(relay), false);
-        peer.start_handshake();
+        peer.set_relay(Some(relay), false);
         Ok(())
     }
 
@@ -748,17 +928,18 @@ impl Session {
             let peer = peers.by_id.get(&packet.from).cloned();
             drop(peers);
             if let Some(peer) = peer {
-                self.receive_packet(&peer, &packet.data);
+                self.receive_packet(&peer, None, &packet.data);
             }
         }
     }
 
-    fn receive_packet(&self, peer: &Peer, data: &[u8]) {
+    /// Returns whether the packet belongs to the tunnel of this peer.
+    fn receive_packet(&self, peer: &Peer, from: Option<IpAddr>, data: &[u8]) -> bool {
         let mut buffer = vec![0u8; TUNNEL_BUFFER.max(data.len())];
         let mut tunnel = peer.tunnel.lock().expect("tunnel lock");
         let mut input = data;
         loop {
-            match tunnel.decapsulate(None, input, &mut buffer) {
+            match tunnel.decapsulate(from, input, &mut buffer) {
                 TunnResult::WriteToNetwork(reply) => {
                     peer.transmit(reply);
                     // Packets that waited for the handshake come out one at a time.
@@ -766,9 +947,10 @@ impl Session {
                 }
                 TunnResult::WriteToTunnelV4(packet, source) => {
                     self.accept_packet(peer, source, packet);
-                    return;
+                    return true;
                 }
-                _ => return,
+                TunnResult::Err(_) => return false,
+                _ => return true,
             }
         }
     }
@@ -1060,12 +1242,46 @@ impl Session {
         }
     }
 
+    pub fn stun_statuses(&self) -> Vec<StunStatus> {
+        self.direct
+            .as_ref()
+            .map(|d| d.statuses())
+            .unwrap_or_default()
+    }
+
     pub fn with_routes<T>(&self, f: impl FnOnce(&Routes) -> T) -> T {
         f(&self.routes.read().expect("routes lock"))
     }
 
     pub fn with_routes_mut<T>(&self, f: impl FnOnce(&mut Routes) -> T) -> T {
         f(&mut self.routes.write().expect("routes lock"))
+    }
+}
+
+/// Opens the socket for direct paths, unless the user wants relays only. Relays still work
+/// if that fails, so it is no reason to stay offline.
+fn open_direct(profile: &Profile) -> Option<Arc<Direct>> {
+    if profile.force_relay || is_relay_forced() {
+        return None;
+    }
+    match Direct::open() {
+        Ok(direct) => Some(Arc::new(direct)),
+        Err(error) => {
+            warning!("only relays can be used: open a UDP socket: {error}");
+            None
+        }
+    }
+}
+
+fn is_relay_forced() -> bool {
+    let value = std::env::var(ENV_FORCE_RELAY).unwrap_or_default();
+    match value.to_ascii_lowercase().as_str() {
+        "" | "0" | "f" | "false" => false,
+        "1" | "t" | "true" => true,
+        _ => {
+            warning!("{ENV_FORCE_RELAY} must be true or false");
+            false
+        }
     }
 }
 
@@ -1086,6 +1302,47 @@ fn parse_authority(text: &str, tls: bool) -> Option<Server> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_keeps_its_tunnel_when_the_path_changes() {
+        let profile = Profile::new("a".into(), "a".into());
+        let about = PeerAbout {
+            name: String::new(),
+            ip: Ipv4Addr::new(100, 64, 0, 2),
+        };
+        let other = Profile::new("b".into(), "b".into()).public_key();
+        let (peer, mut events) = Peer::new(&profile, None, other, about).unwrap();
+        let direct = DirectPath {
+            remote: "192.168.1.4:51820".parse().unwrap(),
+            remote_kind: "host",
+            local: "192.168.1.3:51820".parse().unwrap(),
+            local_kind: "host",
+        };
+        let relay = Arc::new(RelayConn::unconnected("rel://r"));
+        let since = |peer: &Peer| peer.path.lock().unwrap().changed;
+        assert_eq!(peer.status().state, "Connecting");
+        peer.transmit(b"x");
+        assert!(matches!(events.try_recv(), Ok(PeerEvent::Wanted)));
+
+        peer.set_relay(Some(relay.clone()), false);
+        let start = since(&peer);
+        peer.set_direct(Some(direct.clone()));
+        assert!(peer.status().direct.is_some() && peer.status().relay.is_some());
+        peer.set_direct(None);
+        assert_eq!(peer.status().state, "Connected", "the relay takes over");
+        assert_eq!(since(&peer), start, "the tunnel does not start over");
+
+        peer.set_direct(Some(direct));
+        peer.set_relay(None, false);
+        assert_eq!(peer.status().state, "Connected", "the direct path stays");
+        peer.transmit(b"x");
+        assert!(events.try_recv().is_err(), "nothing is missing");
+        assert_eq!(since(&peer), start);
+
+        peer.set_direct(None);
+        assert_eq!(peer.status().state, "Connecting");
+        assert!(since(&peer) > start);
+    }
 
     #[test]
     fn signal_addresses_come_with_and_without_a_scheme() {
