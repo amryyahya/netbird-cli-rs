@@ -43,8 +43,8 @@ As the table shows, **downloads into the tablet are about 20 times slower than w
 official daemon**. The first download ran at 1.18 MB/s, the later ones at about 0.07 MB/s, over
 the same relay that Go used at full speed. The cause is not known yet; the way the daemon
 receives TCP data is the suspect. Until that is fixed, this suits SSH, small pages and API
-calls, not large files. Tun mode leaves TCP to Android's kernel, so it may not be affected; that
-has not been measured on the tablet yet.
+calls, not large files. Tun mode leaves TCP to Android's kernel and is much faster: about
+0.7 MB/s on the same tablet, through a relay.
 
 ## Installing
 
